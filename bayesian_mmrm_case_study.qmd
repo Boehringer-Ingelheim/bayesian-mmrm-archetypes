@@ -1,0 +1,2203 @@
+---
+title: "Bayesian MMRM case study"
+subtitle: "Companion reproducible report"
+author: "Christian Stock"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+    df-print: paged
+    fig-width: 7
+    fig-height: 5.5
+params:
+  repo: "https://github.com/boehringer-ingelheim/bayesian-mmrm-archetypes"
+execute:
+  echo: true
+  warning: false
+  message: false
+  comment: "#"
+---
+
+# About this report
+
+Code and output for the case study of the accompanying manuscript; models are
+described there. Source, extracted historical data, and rendered report:
+`r params$repo` (the commit is recorded under Session info). Figures are
+written to `figures/`, fitted models and result tables to `objects/`.
+
+Model-fitting chunks are cached and re-run when their code or the inputs in
+`cache.extra` change. Render with `--cache-refresh` to force a full re-run.
+
+| Manuscript item | Chunk label |
+|---|---|
+| Fig. historical data | `fig-hist-cfb` |
+| Fig. placebo priors | `fig-prior-dist-compare` |
+| Fig. observed means | `fig-cs-observed` |
+| Tab. predictive distributions, ESS | `outp-prior-table` |
+| Tab. results (incl. true values, largest MCSE) | `outp-results-table` |
+| Tab. contrast of analyses (incl. true values) | `outp-comparison-placebo`, `outp-comparison-effect` |
+| Tab. conflict scenario | `outp-conflict-table` |
+| Text: normal approximation of the meta-regression prior, prior SD of the visit average | `prior-normal-approx` |
+| Text: prior checks (incl. SD ratios of the prior-only fits) | `prior-impl-check`, `prior-plausibility`, `prior-data-conflict` |
+| Text: diagnostics | `diag-overview`, `conflict-diagnostics` |
+| Text: weak prior vs. REML | `weak-vs-reml` |
+| Text: joint vs. independent margins, shift toward the historical mean | `outp-borrowing` |
+| Text: conflict scenario (tail probabilities, shifts, widths) | `conflict-check`, `outp-conflict-table` |
+| Figs. placebo means, effects | `fig-cs-placebo-compare`, `fig-cs-teffect` |
+| App. C: trace plots, PP checks | `fig-app-traceplots`, `fig-app-ppcheck-overall`, `fig-app-ppcheck-visit` |
+| App. C: predictive correlations | `outp-predictive-correlation` |
+| App. C: within-study correlation sensitivity | `lmr-sensitivity`, `map-sensitivity` |
+| Robustification sensitivity, both scenarios | `outp-sensitivity-table` |
+| Text: posterior weight of the robust component | `outp-mixture-weights` |
+| Text: joint prior-data conflict check | `prior-data-conflict`, `conflict-check` |
+| App. C: leave-one-trial-out | `outp-loo-sensitivity` |
+| App. C: prior vs. posterior, probabilities | `fig-prior-posterior`, `fig-posterior-probabilities` |
+
+# Setup
+
+```{r}
+#| label: setup
+script_start <- Sys.time()
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(readr)
+  library(stringr)
+  library(ggplot2)
+  library(gt)
+  library(cmdstanr)
+  library(brms)
+  library(brms.mmrm)
+  library(posterior)
+  library(bayesplot)
+  library(ggdist)
+  library(distributional)
+  library(mmrm)
+  library(emmeans)
+  library(RBesT)
+})
+
+seed <- 4567L
+set.seed(seed)
+
+# Parallel computing: chains run in parallel within a model, and models run
+# in parallel across forked R processes (Linux, macOS). With 32 cores, four
+# models with eight chains each run at the same time.
+n_cores <- 32L
+mcmc_settings <- list(
+  chains = 8L,
+  iter_warmup = 1000L,
+  iter_sampling = 1500L,
+  adapt_delta = 0.99,
+  max_treedepth = 15L
+)
+# Prior-only fits: long chains, so that the second moments of the mixture
+# priors are estimated precisely
+prior_only_settings <- list(iter_warmup = 1000L, iter_sampling = 5000L)
+n_workers <- if (.Platform$OS.type == "windows") {
+  1L
+} else {
+  max(1L, n_cores %/% mcmc_settings$chains)
+}
+
+# Map over a list in parallel; stops if any element fails
+par_map <- function(x, f, workers = n_workers) {
+  out <- parallel::mclapply(
+    x, f,
+    mc.cores = min(length(x), workers),
+    mc.preschedule = FALSE
+  )
+  failed <- vapply(out, inherits, logical(1), what = "try-error")
+  if (any(failed)) {
+    stop("Parallel job failed: ", paste(names(x)[failed], collapse = ", "),
+         "\n", out[failed][[1]])
+  }
+  out
+}
+
+dir.create("figures", showWarnings = FALSE)
+dir.create("objects", showWarnings = FALSE)
+```
+
+```{r}
+#| label: setup-output
+#| code-fold: true
+fig_width <- 8
+fig_height <- 6
+
+# cairo_pdf renders Unicode characters (minus sign, Greek letters)
+save_fig <- function(plot, name, width = fig_width, height = fig_height) {
+  ggsave(
+    filename = file.path("figures", paste0(name, ".pdf")),
+    plot = plot, width = width, height = height, device = cairo_pdf
+  )
+  plot
+}
+
+arm_cols <- c(Placebo = "#0073c2", Active = "#cd534c")
+historical_study_cols <- c(
+  "Atkinson 2014" = "#2f5c8a",
+  "Atkinson 2018" = "#3f8fa8",
+  "Durgam 2018" = "#4f9e72",
+  "Emslie 2014" = "#c07a48",
+  "Weihs 2018" = "#8a5a79"
+)
+
+primary_level <- "Meta-regression prior, joint"
+independent_level <- "Meta-regression prior, independent"
+map_level <- "Multivariate MAP prior"
+informative_levels <- c(primary_level, independent_level, map_level)
+analysis_levels <- c("Frequentist", "Weak prior", informative_levels)
+
+# Sensitivity analyses: robustified priors (w: weight of the robust component)
+sensitivity_levels <- c(
+  "Meta-regression prior, robust (w = 0.2)",
+  "Meta-regression prior, robust (w = 0.5)",
+  "Multivariate MAP prior (w = 0.5)"
+)
+# Comparator: informative prior on the Week 8 placebo mean only
+single_level <- "Meta-regression prior, Week 8 only"
+sensitivity_levels <- c(sensitivity_levels, single_level)
+all_levels <- c(analysis_levels, sensitivity_levels)
+
+# Short labels for legends and panel titles (as in the manuscript tables)
+analysis_labels <- c(
+  "REML", "Weak prior", "Meta-reg., joint", "Meta-reg., independent",
+  "Multivariate MAP"
+) |>
+  set_names(analysis_levels)
+short_labels <- c(
+  analysis_labels,
+  c("Meta-reg., robust (w = 0.2)", "Meta-reg., robust (w = 0.5)",
+    "Multivariate MAP (w = 0.5)", "Meta-reg., Week 8 only") |>
+    set_names(sensitivity_levels)
+)
+analysis_cols <- c("#868686", "#3b7ea8", "#f38c36", "#a8571b", "#7b4fa0") |>
+  set_names(analysis_levels)
+analysis_shapes <- c(15, 17, 16, 1, 18) |>
+  set_names(analysis_levels)
+
+# The two meta-regression priors have the same margins
+prior_cols <- c(
+  "Meta-regression prior" = "#f38c36",
+  "Multivariate MAP prior" = "#7b4fa0"
+)
+
+# Axis labels: variable and unit, as in clinical journals
+y_hist <- "Mean change from baseline in\nCDRS-R total score (points)"
+y_observed <- paste0("Observed mean change from baseline\n",
+                     "in CDRS-R total score (points)")
+y_placebo <- "Placebo mean change from baseline\nin CDRS-R total score (points)"
+y_effect <- paste0(
+  "Difference (active \u2212 placebo) in mean change\n",
+  "from baseline in CDRS-R total score (points)"
+)
+x_week <- "Week"
+
+theme_set(
+  theme_bw(base_size = 14) +
+    theme(
+      plot.title.position = "plot",
+      plot.margin = margin(4, 8, 2, 4),
+      panel.grid.minor = element_blank(),
+      strip.background = element_rect(fill = "gray95"),
+      legend.position = "bottom",
+      legend.justification = "center",
+      legend.location = "plot",
+      legend.margin = margin(0, 0, 0, 0),
+      legend.box.spacing = unit(4, "pt"),
+      legend.key.spacing.x = unit(10, "pt"),
+      legend.title = element_blank()
+    )
+)
+one_row_legend <- guides(
+  color = guide_legend(nrow = 1),
+  shape = guide_legend(nrow = 1),
+  fill = guide_legend(nrow = 1)
+)
+
+# Readable column labels for all tables
+col_labels <- c(
+  study = "Study", registration = "Registration", pmid = "PMID",
+  base_n = "N (baseline)", baseline = "Baseline mean (SD)",
+  age = "Age range, years (mean)", prop_female = "Female",
+  duration = "Duration, weeks", weeks = "Weeks reported",
+  week = "Week", cfb_n = "N", cfb_est = "Mean change", cfb_se = "SE",
+  start = "First row", n_obs = "Visits",
+  mean = "Mean", sd = "SD", median = "Median",
+  lower = "2.5%", upper = "97.5%",
+  prob = "Quantile", draws = "Draws", normal = "Normal approx.",
+  difference = "Difference",
+  model = "Analysis", source = "Analysis", quantity = "Quantity",
+  draw_mean = "Mean (draws)", draw_sd = "SD (draws)", sd_ratio = "SD ratio",
+  sd_ratio_min = "Min. SD ratio", sd_ratio_max = "Max. SD ratio",
+  max_abs_difference = "Max. |difference|",
+  proportion_outside = "Outside 17\u2013113",
+  observed = "Observed mean", prior_pred_median = "Prior pred. median",
+  p_two_sided = "Two-sided tail prob.", p_min = "Min. tail prob.",
+  distance = "Mahalanobis distance", p_joint = "Joint tail prob.",
+  prior_weight = "Prior weight",
+  max_rhat = "Max. R-hat", min_ess_bulk = "Min. bulk ESS",
+  min_ess_tail = "Min. tail ESS", divergent = "Divergent",
+  max_treedepth_hits = "Max. tree depth hits",
+  estimate = "Estimate", width = "Interval width",
+  width_vs_reml = "Width vs. REML", width_vs_weak = "Width vs. weak prior",
+  pr_benefit = "Pr(\u03b4 < 0)", pr_relevant = "Pr(\u03b4 < \u22123)",
+  shift_vs_weak = "Shift vs. weak prior", implied_ess = "Implied ESS",
+  sd_pred = "Predictive SD", sd_prior = "Prior SD", ess = "Prior ESS",
+  sigma = "Residual SD",
+  excluded_study = "Excluded study", shift = "Shift",
+  max_abs_shift = "Max. |shift|", max_abs_shift_week8 = "Max. |shift|, Week 8",
+  within_study = "Within-study correlation",
+  corr_week1_week8 = "Corr. Week 1\u20138",
+  corr_adjacent_mean = "Mean adjacent corr.",
+  rho_b_median = "\u03c1_b (median)",
+  main = "Main scenario", conflict = "Conflict scenario",
+  scenario = "Scenario",
+  shift_in_prior_sd = "Shift (prior SDs)",
+  estimate_difference = "Estimate difference", width_ratio = "Width ratio",
+  placebo = "Placebo mean", placebo_lower = "Lower", placebo_upper = "Upper",
+  placebo_width = "Width", placebo_width_vs_weak = "Width vs. weak prior",
+  placebo_bias = "Bias", effect = "Difference", effect_lower = "Lower",
+  effect_upper = "Upper", effect_bias = "Bias"
+)
+
+# Short analysis label where one exists, otherwise the input
+short_label <- function(x) {
+  x <- as.character(x)
+  i <- x %in% names(short_labels)
+  x[i] <- short_labels[x[i]]
+  x
+}
+
+# gt table; doubles get `decimals` decimals
+gt_tab <- function(data, groupname_col = NULL, decimals = 2) {
+  data <- data |>
+    ungroup() |>
+    mutate(across(any_of(c("model", "source")), short_label))
+  labs <- col_labels[setdiff(intersect(names(col_labels), names(data)),
+                             groupname_col)]
+  gt(data, groupname_col = groupname_col) |>
+    cols_label(.list = as.list(labs)) |>
+    fmt_number(columns = where(is.double), decimals = decimals) |>
+    fmt_integer(
+      columns = any_of(c("week", "cfb_n", "base_n", "duration", "divergent",
+                         "max_treedepth_hits")) & where(is.numeric)
+    ) |>
+    sub_missing(missing_text = "\u2014") |>
+    opt_row_striping() |>
+    tab_options(table.font.size = px(13), data_row.padding = px(3))
+}
+```
+
+# Planning values
+
+Design values for the simulation, the heterogeneity priors, the robust prior
+components, and the within-study correlation of the historical visit means.
+
+```{r}
+#| label: planning
+analysis_visits <- c(1, 2, 4, 6, 8)
+n_visits <- length(analysis_visits)
+visit_names <- paste0("Week", analysis_visits)
+log_time <- log1p(analysis_visits)
+
+planning <- list(
+  primary_visit = 8L,
+  n_placebo = 60L,
+  n_active = 120L,
+  posterior_probability_threshold = 0.975,
+  null_margin = 0,
+  clinically_relevant_margin = -3,
+  cdrs_range = c(17, 113)
+)
+
+# Residual SD and within-patient correlation of change scores (design values)
+residual_sd_planning <- c(6.5, 7.5, 8, 9, 9.5)
+correlation_planning <- outer(log_time, log_time, \(a, b) 0.7^abs(a - b))
+dimnames(correlation_planning) <- list(visit_names, visit_names)
+round(correlation_planning, 2)
+```
+
+# Historical placebo data
+
+Arm-level data of the five pill-placebo arms, extracted from ClinicalTrials.gov
+or the publications (Zhou et al., Lancet Psychiatry 2020). Change from baseline
+(CFB) in CDRS-R total score; one standard error per arm.
+
+```{r}
+#| label: hist-data
+hist_studies <- tribble(
+  ~first_author, ~year, ~registration, ~pmid, ~base_n, ~base_est, ~base_sd,
+  ~cfb_n, ~cfb_se, ~duration, ~age_min, ~age_max, ~mean_age, ~prop_female,
+  "Atkinson", 2014L, "NCT00849901", 24813026L, 103L, 60.20, 11.67,
+  103L, 1.100, 10L, 7L, 17L, 13.2, 0.520,
+  "Atkinson", 2018L, "NCT01371734", 29185786L, 120L, 57.28, 8.94,
+  119L, 1.130, 8L, 7L, 17L, 13.2, 0.500,
+  "Durgam", 2018L, "NCT01878292", 29633166L, 171L, 57.50, 8.60,
+  170L, 0.921, 8L, 12L, 17L, 14.8, 0.595,
+  "Emslie", 2014L, "NCT00849693", 24815533L, 122L, 58.20, 9.35,
+  117L, 1.270, 10L, 7L, 17L, 13.9, 0.570,
+  "Weihs", 2018L, "NCT01372150", 29189044L, 112L, 56.53, 8.94,
+  99L, 1.180, 8L, 7L, 17L, 12.7, 0.540
+)
+
+hist_cfb <- tribble(
+  ~first_author, ~year, ~week, ~cfb_est,
+  "Atkinson", 2014L, 1, -7.50,
+  "Atkinson", 2014L, 2, -12.10,
+  "Atkinson", 2014L, 4, -17.40,
+  "Atkinson", 2014L, 7, -20.90,
+  "Atkinson", 2014L, 10, -24.30,
+  "Atkinson", 2018L, 1, -9.70,
+  "Atkinson", 2018L, 2, -15.90,
+  "Atkinson", 2018L, 3, -17.80,
+  "Atkinson", 2018L, 4, -21.00,
+  "Atkinson", 2018L, 6, -22.00,
+  "Atkinson", 2018L, 8, -22.85,
+  "Durgam", 2018L, 1, -9.10,
+  "Durgam", 2018L, 2, -14.60,
+  "Durgam", 2018L, 3, -17.20,
+  "Durgam", 2018L, 4, -19.90,
+  "Durgam", 2018L, 6, -21.60,
+  "Durgam", 2018L, 8, -22.48,
+  "Emslie", 2014L, 1, -6.50,
+  "Emslie", 2014L, 2, -11.60,
+  "Emslie", 2014L, 4, -16.30,
+  "Emslie", 2014L, 7, -20.20,
+  "Emslie", 2014L, 10, -21.60,
+  "Weihs", 2018L, 1, -5.70,
+  "Weihs", 2018L, 2, -11.80,
+  "Weihs", 2018L, 3, -16.70,
+  "Weihs", 2018L, 4, -19.40,
+  "Weihs", 2018L, 6, -21.60,
+  "Weihs", 2018L, 8, -23.07
+)
+
+# All extracted data in one table (the former hist_pbo_dat.csv)
+historical_raw <- hist_cfb |>
+  left_join(hist_studies, by = c("first_author", "year")) |>
+  mutate(
+    study = factor(paste(first_author, year)),
+    group = "Pill-PBO",
+    assessment = if_else(week == duration, "primary", "other")
+  ) |>
+  arrange(study, week)
+stopifnot(nrow(historical_raw) == 28L, !anyNA(historical_raw))
+write_csv(historical_raw, "objects/hist_pbo_dat.csv")
+
+# Study characteristics
+historical_raw |>
+  summarize(
+    weeks = paste(week, collapse = ", "),
+    .by = c(study, registration, pmid, base_n, base_est, base_sd, cfb_n,
+            cfb_se, duration, age_min, age_max, mean_age, prop_female)
+  ) |>
+  transmute(
+    study, registration, pmid = as.character(pmid), base_n,
+    baseline = sprintf("%.1f (%.1f)", base_est, base_sd),
+    age = sprintf("%d\u2013%d (%.1f)", age_min, age_max, mean_age),
+    prop_female, duration, cfb_n, cfb_se, weeks
+  ) |>
+  gt_tab() |>
+  fmt_percent(columns = prop_female, decimals = 0) |>
+  fmt_number(columns = cfb_se, decimals = 3)
+
+# Mean change from baseline by week
+historical_raw |>
+  select(study, week, cfb_est, cfb_se) |>
+  gt_tab(groupname_col = "study")
+```
+
+```{r}
+#| label: fig-hist-cfb
+#| fig-cap: "Mean change from baseline in CDRS-R total score in the historical pill-placebo arms, with 95% confidence intervals."
+#| code-fold: true
+dodge <- position_dodge(width = 0.5)
+p <- ggplot(
+  historical_raw,
+  aes(x = week, y = cfb_est, color = study, group = study)
+) +
+  geom_errorbar(
+    aes(ymin = cfb_est - qnorm(0.975) * cfb_se,
+        ymax = cfb_est + qnorm(0.975) * cfb_se),
+    width = 0.3, position = dodge
+  ) +
+  geom_point(size = 2.2, position = dodge) +
+  scale_color_manual(values = historical_study_cols) +
+  scale_x_continuous(breaks = sort(unique(historical_raw$week)),
+                     expand = expansion(add = 0.4)) +
+  scale_y_continuous(breaks = seq(-30, 0, 5)) +
+  labs(x = x_week, y = y_hist) +
+  one_row_legend
+save_fig(p, "fig-hist-cfb", width = 7, height = 4.5)
+```
+
+# Historical syntheses
+
+Both syntheses use the same within-study correlation of the reported means of
+an arm.
+
+```{r}
+#| label: within-study-corr
+historical_weeks <- historical_raw$week |>
+  keep(\(w) w <= max(analysis_visits)) |>
+  unique() |>
+  sort()
+
+# Correlation matrix of the reported means at the historical weeks;
+# f is a function of two log-time vectors
+week_corr <- function(f) {
+  m <- outer(log1p(historical_weeks), log1p(historical_weeks), f)
+  diag(m) <- 1
+  dimnames(m) <- list(historical_weeks, historical_weeks)
+  m
+}
+constant <- function(r) \(a, b) rep(r, length(a))
+
+# Planning within-patient correlation (working value), constant correlations, and
+# independent sampling errors
+within_study_corr <- list(
+  "Planning correlation" = week_corr(\(a, b) 0.7^abs(a - b)),
+  "Constant 0.3" = week_corr(constant(0.3)),
+  "Constant 0.7" = week_corr(constant(0.7)),
+  "Independent" = week_corr(constant(0))
+)
+analysis_weeks_chr <- as.character(analysis_visits)
+stopifnot(all.equal(
+  unname(within_study_corr[[1]][analysis_weeks_chr, analysis_weeks_chr]),
+  unname(correlation_planning)
+))
+
+# Sample a synthesis model. Returns draws and diagnostics, not the cmdstanr
+# object, so that the result can be cached (the object points to temporary
+# CSV files).
+sample_synthesis <- function(model, data, variables, adapt_delta) {
+  fit <- model$sample(
+    data = data,
+    seed = seed,
+    chains = mcmc_settings$chains,
+    parallel_chains = mcmc_settings$chains,
+    iter_warmup = mcmc_settings$iter_warmup,
+    iter_sampling = mcmc_settings$iter_sampling,
+    adapt_delta = adapt_delta,
+    max_treedepth = mcmc_settings$max_treedepth,
+    refresh = 0,
+    show_messages = FALSE
+  )
+  list(draws = fit$draws(variables), diagnostics = fit$diagnostic_summary())
+}
+
+# Draws of a vector over the analysis visits (default: new-trial predictive)
+synthesis_matrix <- function(fit, variable = "theta_new") {
+  m <- subset_draws(fit$draws, variable = variable) |>
+    as_draws_matrix() |>
+    unclass() |>
+    as.matrix()
+  m <- m[, seq_len(n_visits)]
+  colnames(m) <- visit_names
+  m
+}
+
+summarize_matrix <- function(m) {
+  tibble(
+    week = analysis_visits,
+    mean = colMeans(m),
+    sd = apply(m, 2, sd),
+    median = apply(m, 2, median),
+    lower = apply(m, 2, quantile, 0.025),
+    upper = apply(m, 2, quantile, 0.975)
+  )
+}
+
+synthesis_table <- function(fit, variables) {
+  summarize_draws(subset_draws(fit$draws, variable = variables)) |>
+    select(variable, mean, median, sd, q5, q95, rhat, ess_bulk, ess_tail) |>
+    gt() |>
+    fmt_number(columns = -c(variable, ess_bulk, ess_tail), decimals = 3) |>
+    fmt_integer(columns = c(ess_bulk, ess_tail)) |>
+    cols_label(variable = "Parameter", mean = "Mean", median = "Median",
+               sd = "SD", q5 = "5%", q95 = "95%", rhat = "R-hat",
+               ess_bulk = "Bulk ESS", ess_tail = "Tail ESS")
+}
+
+# New-trial predictive distribution by within-study correlation
+within_study_sensitivity <- function(fits) {
+  imap_dfr(fits, \(fit, name) {
+    m <- synthesis_matrix(fit)
+    r <- cor(m)
+    summarize_matrix(m) |>
+      select(week, mean, sd) |>
+      mutate(
+        within_study = name,
+        corr_week1_week8 = r["Week1", "Week8"],
+        corr_adjacent_mean = mean(r[cbind(1:(n_visits - 1), 2:n_visits)])
+      )
+  })
+}
+```
+
+## Longitudinal meta-regression
+
+```{r}
+#| label: lmr-stan
+# Quadratic in centered log-time with a correlated random intercept and slope.
+# sigma_v: SD of visit-level deviations of the latent arm means from the
+# arm-specific curve (integrated out; makes the predictive covariance full
+# rank). The reported means of an arm have covariance
+# R_within * se * se' (correlated sampling errors).
+lmr_stan_code <- "
+data {
+  int<lower=1> N;
+  int<lower=1> H;
+  int<lower=1> J;
+  array[H] int<lower=1> start;
+  array[H] int<lower=1> n_obs;
+  vector[N] y;
+  vector<lower=0>[N] se;
+  vector[N] x;                       // log(1 + week) - log(9)
+  matrix[N, N] R_within;             // within-study correlation of the means
+  vector[J] x_new;                   // analysis visits
+}
+parameters {
+  vector[3] alpha;
+  vector<lower=0>[2] tau;
+  cholesky_factor_corr[2] L_u;
+  real<lower=0> sigma_v;
+  matrix[2, H] z;
+}
+transformed parameters {
+  matrix[H, 2] u = (diag_pre_multiply(tau, L_u) * z)';
+}
+model {
+  alpha ~ normal([-20, 0, 0]', [10, 10, 5]');
+  tau ~ student_t(3, 0, [1, 0.5]');
+  L_u ~ lkj_corr_cholesky(6);
+  sigma_v ~ student_t(3, 0, 1);
+  to_vector(z) ~ std_normal();
+  for (h in 1:H) {
+    int n = n_obs[h];
+    int s0 = start[h];
+    int s1 = s0 + n - 1;
+    vector[n] xh = x[s0:s1];
+    vector[n] m = alpha[1] + alpha[2] * xh + alpha[3] * square(xh)
+                  + u[h, 1] + u[h, 2] * xh;
+    matrix[n, n] V = add_diag(
+      quad_form_diag(R_within[s0:s1, s0:s1], se[s0:s1]), square(sigma_v)
+    );
+    y[s0:s1] ~ multi_normal(m, V);
+  }
+}
+generated quantities {
+  real rho_u = L_u[2, 1];
+  // population-average trajectory and latent arm means in a new trial
+  vector[J] mu_pop = alpha[1] + alpha[2] * x_new + alpha[3] * square(x_new);
+  vector[J] theta_new;
+  {
+    vector[2] u_new = multi_normal_cholesky_rng(
+      rep_vector(0, 2), diag_pre_multiply(tau, L_u)
+    );
+    for (j in 1:J) {
+      theta_new[j] = mu_pop[j] + u_new[1] + u_new[2] * x_new[j]
+                     + normal_rng(0, sigma_v);
+    }
+  }
+}
+"
+# Written to objects/ so that the compiled model is reused across sessions
+lmr_stan_model <- cmdstan_model(write_stan_file(lmr_stan_code, dir = "objects"))
+
+primary_log_week <- log1p(planning$primary_visit)
+historical_model_data <- historical_raw |>
+  filter(week <= max(analysis_visits)) |>
+  mutate(study = droplevels(study),
+         log_week_centered = log1p(week) - primary_log_week) |>
+  arrange(study, week)
+
+fit_lmr <- function(data = historical_model_data,
+                    R_within = within_study_corr[["Planning correlation"]]) {
+  index <- data |>
+    mutate(row = row_number()) |>
+    summarize(start = min(row), n_obs = n(), .by = study)
+  weeks <- as.character(data$week)
+  sample_synthesis(
+    lmr_stan_model,
+    data = list(
+      N = nrow(data),
+      H = nrow(index),
+      J = n_visits,
+      start = index$start,
+      n_obs = index$n_obs,
+      y = data$cfb_est,
+      se = data$cfb_se,
+      x = data$log_week_centered,
+      R_within = unname(R_within[weeks, weeks]),
+      x_new = log_time - primary_log_week
+    ),
+    variables = c("alpha", "tau", "rho_u", "sigma_v", "mu_pop", "theta_new"),
+    adapt_delta = mcmc_settings$adapt_delta
+  )
+}
+```
+
+```{r}
+#| label: lmr-fit
+#| cache: true
+#| cache.extra: !expr rlang::hash(list(historical_model_data, within_study_corr, mcmc_settings, lmr_stan_code))
+# Fit under the working correlation and sensitivity fits
+lmr_fits <- par_map(within_study_corr, \(R) fit_lmr(R_within = R))
+# Leave-one-trial-out fits (planning correlation)
+loo_fits <- levels(historical_model_data$study) |>
+  set_names() |>
+  par_map(\(s) fit_lmr(filter(historical_model_data, study != s)))
+```
+
+```{r}
+#| label: lmr-predictive
+historical_fit <- lmr_fits[["Planning correlation"]]
+historical_fit$diagnostics
+synthesis_table(historical_fit, c("alpha", "tau", "rho_u", "sigma_v"))
+
+# Population-average trajectory: defines the simulation truth
+lmr_population_summary <- summarize_matrix(
+  synthesis_matrix(historical_fit, "mu_pop")
+)
+
+# New-trial predictive distribution: defines the meta-regression prior
+lmr_predictive_matrix <- synthesis_matrix(historical_fit)
+lmr_predictive_summary <- summarize_matrix(lmr_predictive_matrix)
+lmr_predictive_mean <- colMeans(lmr_predictive_matrix)
+lmr_predictive_cov <- cov(lmr_predictive_matrix)
+stopifnot(min(eigen(lmr_predictive_cov, symmetric = TRUE)$values) > 0)
+
+list(population_average = lmr_population_summary,
+     new_trial = lmr_predictive_summary) |>
+  bind_rows(.id = "trajectory") |>
+  gt_tab(groupname_col = "trajectory")
+```
+
+```{r}
+#| label: lmr-sensitivity
+lmr_sensitivity <- within_study_sensitivity(lmr_fits)
+gt_tab(lmr_sensitivity, groupname_col = "within_study")
+```
+
+## Multivariate MAP synthesis
+
+```{r}
+#| label: map-stan
+map_stan_code <- "
+data {
+  int<lower=1> N;
+  int<lower=1> H;
+  int<lower=1> J;
+  array[H] int<lower=1> start;
+  array[H] int<lower=1> n_obs;
+  array[N] int<lower=1, upper=J> visit;
+  vector[N] y;
+  vector<lower=0>[N] se;
+  corr_matrix[J] R_within;           // within-study correlation of visit means
+  vector[J] lt;                      // log(1 + week)
+  vector[J] mu_prior_mean;
+  vector<lower=0>[J] mu_prior_sd;
+  vector<lower=0>[J] tau_prior_scale;
+  real<lower=0> rho_prior_a;
+  real<lower=0> rho_prior_b;
+}
+parameters {
+  vector[J] mu;
+  vector<lower=0>[J] tau;
+  real<lower=0, upper=1> rho_b;      // between-trial corr. per log-time unit
+  array[H] vector[J] z;
+}
+transformed parameters {
+  matrix[J, J] Omega;
+  matrix[J, J] L_Omega;
+  array[H] vector[J] theta;
+  for (j in 1:J) {
+    for (k in 1:J) {
+      Omega[j, k] = (j == k) ? 1.0 : pow(rho_b, abs(lt[j] - lt[k]));
+    }
+  }
+  L_Omega = cholesky_decompose(add_diag(Omega, 1e-9));
+  for (h in 1:H) {
+    theta[h] = mu + diag_pre_multiply(tau, L_Omega) * z[h];
+  }
+}
+model {
+  mu ~ normal(mu_prior_mean, mu_prior_sd);
+  tau ~ normal(0, tau_prior_scale);
+  rho_b ~ beta(rho_prior_a, rho_prior_b);
+  for (h in 1:H) {
+    z[h] ~ std_normal();
+    {
+      int n = n_obs[h];
+      int s0 = start[h];
+      array[n] int idx = visit[s0:(s0 + n - 1)];
+      vector[n] s = se[s0:(s0 + n - 1)];
+      matrix[n, n] V = quad_form_diag(R_within[idx, idx], s);
+      y[s0:(s0 + n - 1)] ~ multi_normal(theta[h][idx], V);
+    }
+  }
+}
+generated quantities {
+  vector[J] theta_new =
+    multi_normal_cholesky_rng(mu, diag_pre_multiply(tau, L_Omega));
+}
+"
+# Written to objects/ so that the compiled model is reused across sessions
+map_stan_model <- cmdstan_model(write_stan_file(map_stan_code, dir = "objects"))
+
+map_settings <- list(
+  robust_weight = 0.2,
+  rho_prior = c(a = 1, b = 1),
+  tau_prior_scale = residual_sd_planning / 4
+)
+
+map_historical_data <- historical_model_data |>
+  filter(week %in% analysis_visits) |>
+  mutate(visit_index = match(week, analysis_visits)) |>
+  arrange(study, visit_index)
+
+map_study_index <- map_historical_data |>
+  mutate(row = row_number()) |>
+  summarize(start = min(row), n_obs = n(),
+            weeks = paste(week, collapse = ", "), .by = study)
+gt_tab(map_study_index)
+
+fit_map_synthesis <- function(R_within) {
+  sample_synthesis(
+    map_stan_model,
+    data = list(
+      N = nrow(map_historical_data),
+      H = nrow(map_study_index),
+      J = n_visits,
+      start = map_study_index$start,
+      n_obs = map_study_index$n_obs,
+      visit = map_historical_data$visit_index,
+      y = map_historical_data$cfb_est,
+      se = map_historical_data$cfb_se,
+      R_within = unname(R_within[analysis_weeks_chr, analysis_weeks_chr]),
+      lt = log_time,
+      mu_prior_mean = rep(-20, n_visits),
+      mu_prior_sd = rep(10, n_visits),
+      tau_prior_scale = map_settings$tau_prior_scale,
+      rho_prior_a = map_settings$rho_prior[["a"]],
+      rho_prior_b = map_settings$rho_prior[["b"]]
+    ),
+    variables = c("mu", "tau", "rho_b", "theta_new"),
+    adapt_delta = 0.999
+  )
+}
+```
+
+```{r}
+#| label: map-fit
+#| cache: true
+#| cache.extra: !expr rlang::hash(list(map_historical_data, within_study_corr, map_settings, mcmc_settings, map_stan_code))
+map_fits <- par_map(within_study_corr, fit_map_synthesis)
+```
+
+```{r}
+#| label: map-summary
+map_stan_fit <- map_fits[["Planning correlation"]]
+map_stan_fit$diagnostics
+synthesis_table(map_stan_fit, c("mu", "tau", "rho_b"))
+
+map_predictive_matrix <- synthesis_matrix(map_stan_fit)
+map_predictive_mean <- colMeans(map_predictive_matrix)
+map_predictive_cov <- cov(map_predictive_matrix)
+map_predictive_summary <- summarize_matrix(map_predictive_matrix)
+gt_tab(map_predictive_summary)
+```
+
+```{r}
+#| label: outp-predictive-correlation
+predictive_correlation <- list(
+  meta_regression = cor(lmr_predictive_matrix),
+  multivariate_map = cor(map_predictive_matrix)
+)
+
+# Upper triangle: meta-regression; lower triangle: multivariate MAP
+combined_corr <- predictive_correlation$meta_regression
+combined_corr[lower.tri(combined_corr)] <-
+  predictive_correlation$multivariate_map[lower.tri(combined_corr)]
+
+as_tibble(combined_corr, rownames = "visit") |>
+  gt(rowname_col = "visit") |>
+  fmt_number(decimals = 2) |>
+  tab_header(title = "Upper: meta-regression; lower: multivariate MAP")
+```
+
+```{r}
+#| label: map-sensitivity
+map_sensitivity <- within_study_sensitivity(map_fits) |>
+  left_join(
+    imap_dfr(map_fits, \(fit, name) tibble(
+      within_study = name,
+      rho_b_median = median(
+        as_draws_matrix(subset_draws(fit$draws, variable = "rho_b"))
+      )
+    )),
+    by = "within_study"
+  )
+gt_tab(map_sensitivity, groupname_col = "within_study")
+```
+
+## Placebo priors
+
+```{r}
+#| label: prior-placebo
+# Meta-regression prior: normal approximation to the new-trial predictive.
+# The joint prior uses its covariance; the independent prior
+# (contrast) uses its margins, so both have identical marginal priors.
+lmr_cov_prior <- lmr_predictive_cov
+
+prior_parameters <- tibble(
+  week = analysis_visits,
+  visit = visit_names,
+  mean = lmr_predictive_mean,
+  sd = sqrt(diag(lmr_cov_prior))
+)
+
+# Multivariate MAP prior: informative component (moment-matched predictive)
+# and correlated unit-information robust component. The robust component is
+# also used for the robustified meta-regression priors (sensitivity).
+map_cov_informative <- map_predictive_cov
+robust_cov <- diag(residual_sd_planning) %*% correlation_planning %*%
+  diag(residual_sd_planning)
+dimnames(robust_cov) <- dimnames(map_cov_informative)
+
+map_prior_parameters <- tibble(
+  week = analysis_visits,
+  visit = visit_names,
+  mean = map_predictive_mean,
+  sd_informative = sqrt(diag(map_cov_informative)),
+  sd_robust = residual_sd_planning,
+  sd = sqrt((1 - map_settings$robust_weight) * sd_informative^2 +
+              map_settings$robust_weight * sd_robust^2)
+)
+
+prior_parameters |>
+  select(week, mean, sd) |>
+  gt_tab() |>
+  tab_header(title = "Meta-regression prior")
+map_prior_parameters |>
+  select(week, mean, sd_informative, sd_robust, sd) |>
+  gt_tab() |>
+  cols_label(sd_informative = "SD, informative", sd_robust = "SD, robust",
+             sd = "SD, mixture") |>
+  tab_header(title = "Multivariate MAP prior")
+
+list(
+  "Meta-regression" = cov2cor(lmr_cov_prior),
+  "Multivariate MAP, informative" = cov2cor(map_cov_informative),
+  "Robust component" = cov2cor(robust_cov)
+) |>
+  map(round, 2)
+```
+
+```{r}
+#| label: prior-normal-approx
+# Quantiles of the predictive draws vs. their normal approximation
+crossing(week = analysis_visits, prob = c(0.025, 0.5, 0.975)) |>
+  mutate(
+    j = match(week, analysis_visits),
+    draws = map2_dbl(j, prob, \(j, p) quantile(lmr_predictive_matrix[, j], p)),
+    normal = qnorm(prob, lmr_predictive_mean[j],
+                   prior_parameters$sd[j]),
+    difference = normal - draws
+  ) |>
+  select(-j) |>
+  gt_tab(groupname_col = "week") |>
+  fmt_number(columns = prob, decimals = 3)
+
+# Prior SD of the placebo mean averaged over the five visits
+tibble(
+  prior = c("Joint prior", "Independent prior"),
+  sd = c(
+    sqrt(sum(lmr_cov_prior)) / n_visits,
+    sqrt(sum(prior_parameters$sd^2)) / n_visits
+  )
+) |>
+  gt_tab() |>
+  cols_label(prior = "Prior for the placebo mean averaged over visits")
+```
+
+```{r}
+#| label: fig-prior-dist-compare
+#| fig-cap: "Marginal priors for the placebo mean change from baseline (50% and 95% intervals). Gray line: posterior median population-average trajectory of the meta-regression."
+#| code-fold: true
+prior_compare_data <- bind_rows(
+  prior_parameters |>
+    transmute(prior = "Meta-regression prior", week,
+              prior_dist = dist_normal(mean, sd)),
+  map_prior_parameters |>
+    transmute(
+      prior = "Multivariate MAP prior", week,
+      prior_dist = dist_mixture(
+        dist_normal(mean, sd_informative),
+        dist_normal(mean, sd_robust),
+        weights = c(1 - map_settings$robust_weight,
+                    map_settings$robust_weight)
+      )
+    )
+)
+
+p <- ggplot() +
+  stat_halfeye(
+    data = prior_compare_data,
+    aes(x = week, ydist = prior_dist, fill = prior),
+    side = "right", scale = 0.6, slab_alpha = 0.9,
+    .width = c(0.5, 0.95), point_size = 1.6
+  ) +
+  geom_line(
+    data = lmr_population_summary, aes(x = week, y = median),
+    linewidth = 0.8, color = "gray40"
+  ) +
+  facet_wrap(vars(prior), nrow = 1) +
+  scale_fill_manual(values = prior_cols) +
+  scale_x_continuous(breaks = analysis_visits,
+                     expand = expansion(add = c(0.5, 0.25))) +
+  scale_y_continuous(breaks = seq(-35, 0, 5)) +
+  coord_cartesian(ylim = c(-35, 0)) +
+  labs(x = x_week, y = y_placebo) +
+  theme(legend.position = "none")
+save_fig(p, "fig-prior-dist-compare", width = 7, height = 4)
+```
+
+# Simulated trial
+
+```{r}
+#| label: sim-trial
+placebo_truth <- lmr_population_summary$mean
+treatment_effect_truth <- c(-0.76, -1.40, -2.10, -2.75, -3.15)
+baseline_slope_truth <- c(-0.12, -0.16, -0.20, -0.22, -0.25)
+covariance_truth <- diag(residual_sd_planning) %*% correlation_planning %*%
+  diag(residual_sd_planning)
+
+simulate_trial <- function(seed, placebo_mean = placebo_truth) {
+  set.seed(seed)
+  n_total <- planning$n_placebo + planning$n_active
+  patients <- tibble(
+    patient = sprintf("P%03d", seq_len(n_total)),
+    treatment = factor(
+      rep(c("Placebo", "Active"), c(planning$n_placebo, planning$n_active)),
+      levels = c("Placebo", "Active")
+    ),
+    baseline = rnorm(n_total, 58, 10)
+  ) |>
+    mutate(baseline_centered = baseline - mean(baseline))
+
+  errors <- matrix(rnorm(n_total * n_visits), n_total) %*%
+    chol(covariance_truth)
+  # Didactic device: residuals centered within arm and visit (before dropout)
+  for (g in levels(patients$treatment)) {
+    rows <- which(patients$treatment == g)
+    errors[rows, ] <- sweep(errors[rows, , drop = FALSE], 2,
+                            colMeans(errors[rows, , drop = FALSE]))
+  }
+  means <- outer(patients$baseline_centered, baseline_slope_truth) +
+    matrix(placebo_mean, n_total, n_visits, byrow = TRUE) +
+    outer(patients$treatment == "Active", treatment_effect_truth)
+
+  patients |>
+    crossing(week = analysis_visits) |>
+    arrange(patient, week) |>
+    mutate(
+      change_complete = as.vector(t(means + errors)),
+      # MAR: dropout depends on baseline, visit, and treatment only
+      dropout_probability = plogis(
+        -3.8 + 0.03 * baseline_centered + 0.1 * week +
+          0.15 * (treatment == "Active")
+      )
+    ) |>
+    group_by(patient) |>
+    mutate(
+      dropout_week = {
+        d <- week[runif(n()) < dropout_probability]
+        if (length(d)) min(d) else Inf
+      },
+      change = if_else(week < dropout_week, change_complete, NA_real_)
+    ) |>
+    ungroup() |>
+    mutate(visit = factor(paste0("Week", week), levels = visit_names)) |>
+    select(patient, treatment, baseline, baseline_centered, week, visit,
+           change, change_complete)
+}
+
+trial_data <- simulate_trial(seed)
+
+# True values, for tables and figures
+truth_placebo <- tibble(week = analysis_visits, value = placebo_truth)
+truth_effect <- tibble(week = analysis_visits, value = treatment_effect_truth)
+
+tibble(week = analysis_visits, placebo = placebo_truth,
+       effect = treatment_effect_truth) |>
+  gt_tab() |>
+  cols_label(placebo = "True placebo mean", effect = "True difference")
+
+trial_data |>
+  summarize(observed = sum(!is.na(change)), n = n(),
+            observed_pct = observed / n, .by = c(treatment, week)) |>
+  gt_tab(groupname_col = "treatment") |>
+  fmt_percent(columns = observed_pct, decimals = 1) |>
+  cols_label(observed = "Observed", n = "Randomized",
+             observed_pct = "Observed (%)")
+```
+
+```{r}
+#| label: fig-cs-observed
+#| fig-cap: "Observed mean change from baseline in CDRS-R total score in the simulated trial, with 95% intervals (mean \u00b1 1.96 SE)."
+#| code-fold: true
+observed_summary <- trial_data |>
+  filter(!is.na(change)) |>
+  summarize(mean = mean(change), se = sd(change) / sqrt(n()),
+            .by = c(treatment, week))
+
+dodge <- position_dodge(width = 0.3)
+p <- ggplot(observed_summary,
+            aes(week, mean, color = treatment, group = treatment)) +
+  geom_errorbar(aes(ymin = mean - qnorm(0.975) * se,
+                    ymax = mean + qnorm(0.975) * se),
+                width = 0.4, position = dodge) +
+  geom_line(linewidth = 0.8, position = dodge) +
+  geom_point(size = 2.8, position = dodge) +
+  scale_color_manual(values = arm_cols) +
+  scale_x_continuous(breaks = analysis_visits,
+                     expand = expansion(add = 0.4)) +
+  scale_y_continuous(breaks = seq(-30, -5, 5)) +
+  coord_cartesian(ylim = c(-30, -5)) +
+  labs(x = x_week, y = y_observed) +
+  one_row_legend
+save_fig(p, "fig-cs-observed", width = 6, height = 4.5)
+```
+
+# Analysis model
+
+```{r}
+#| label: archetype
+make_archetype <- function(data) {
+  brm_data(
+    data = data,
+    outcome = "change",
+    baseline = "baseline_centered",
+    group = "treatment",
+    time = "visit",
+    patient = "patient",
+    reference_group = "Placebo",
+    reference_time = NULL
+  ) |>
+    brm_archetype_effects(
+      intercept = FALSE,
+      baseline = TRUE,
+      baseline_time = TRUE,
+      covariates = FALSE
+    )
+}
+
+analysis_archetype <- make_archetype(trial_data)
+
+analysis_formula <- brm_formula(
+  data = analysis_archetype,
+  sigma = brm_formula_sigma(
+    data = analysis_archetype,
+    intercept = FALSE, baseline = FALSE, baseline_time = FALSE,
+    covariates = FALSE, group = FALSE, group_time = FALSE, time = TRUE
+  ),
+  correlation = "unstructured"
+)
+analysis_formula
+
+b_names <- colnames(
+  brms::make_standata(analysis_formula, data = analysis_archetype,
+                      family = gaussian())$X
+)
+placebo_names <- paste0("x_Placebo_", visit_names)
+active_names <- paste0("x_Active_", visit_names)
+baseline_main_name <- str_subset(b_names, "^nuisance_baseline_centered$")
+baseline_interaction_names <- str_subset(b_names,
+                                         "^nuisance_baseline_centered\\.")
+stopifnot(
+  setequal(b_names, c(placebo_names, active_names,
+                      baseline_main_name, baseline_interaction_names))
+)
+b_names
+```
+
+# Priors for the MMRM
+
+All Bayesian analyses share all priors except the prior on the placebo means.
+
+```{r}
+#| label: prior-common
+prior_sd <- list(
+  placebo_weak = 30,          # weak-prior analysis
+  effect = 15,                # treatment effects, all analyses
+  baseline_main = 0.5,        # baseline slope at the reference visit (Week 8)
+  baseline_interaction = 0.25 # visit-specific deviations of the slope
+)
+
+effect_labels <- reduce(
+  visit_names,
+  \(labels, v) brm_prior_label(
+    label = labels, code = paste0("normal(0, ", prior_sd$effect, ")"),
+    group = "Active", time = v
+  ),
+  .init = NULL
+)
+
+baseline_priors <- c(
+  set_prior(paste0("normal(0, ", prior_sd$baseline_main, ")"),
+            class = "b", coef = baseline_main_name),
+  map(baseline_interaction_names, \(coef) set_prior(
+    paste0("normal(0, ", prior_sd$baseline_interaction, ")"),
+    class = "b", coef = coef
+  )) |>
+    reduce(c)
+)
+
+covariance_priors <- c(
+  set_prior("normal(log(8), 0.35)", class = "b", dpar = "sigma"),
+  set_prior("lkj(1)", class = "cortime")
+)
+
+# Visit-wise priors, assigned by label
+visitwise_priors <- function(means, sds) {
+  labels <- reduce(
+    seq_len(n_visits),
+    \(labels, j) brm_prior_label(
+      label = labels,
+      code = sprintf("normal(%.6f, %.6f)", means[j], sds[j]),
+      group = "Placebo", time = visit_names[j]
+    ),
+    .init = effect_labels
+  )
+  c(
+    brm_prior_archetype(label = labels, archetype = analysis_archetype),
+    baseline_priors,
+    covariance_priors
+  )
+}
+
+visitwise_spec <- function(means, sds, offset) {
+  list(prior = visitwise_priors(means, sds), stanvars = NULL, offset = offset,
+       intended = tibble(week = analysis_visits, mean = means, sd = sds))
+}
+
+# Joint priors: multivariate normal mixture over all mean-model coefficients.
+# Treatment-effect and baseline coefficients are independent of the placebo
+# block and keep the SDs above. With weight w > 0, the robust component
+# (same mean, covariance robust_cov) is added.
+idx_placebo <- match(placebo_names, b_names)
+other_sd <- set_names(rep(0, length(b_names)), b_names)
+other_sd[active_names] <- prior_sd$effect
+other_sd[baseline_main_name] <- prior_sd$baseline_main
+other_sd[baseline_interaction_names] <- prior_sd$baseline_interaction
+
+full_mean <- function(placebo_mean) {
+  replace(rep(0, length(b_names)), idx_placebo, placebo_mean)
+}
+full_covariance <- function(placebo_block) {
+  s <- diag(other_sd^2)
+  s[idx_placebo, idx_placebo] <- placebo_block
+  s
+}
+
+analysis_priors_joint <- c(
+  set_prior("mixmvnorm(prior_w, prior_m, prior_sigma_L)", class = "b"),
+  covariance_priors
+)
+
+# Covariance of the placebo block under the mixture (common component mean)
+mixture_cov <- function(S, w) (1 - w) * S + w * robust_cov
+
+joint_spec <- function(m, S, w, offset) {
+  informative <- c(1 - w, full_mean(m), full_covariance(S))
+  mix <- if (w == 0) {
+    RBesT::mixmvnorm(informative = informative)
+  } else {
+    RBesT::mixmvnorm(
+      informative = informative,
+      robust = c(w, full_mean(m), full_covariance(robust_cov))
+    )
+  }
+  list(
+    prior = analysis_priors_joint,
+    stanvars = RBesT::mixstanvar(prior = mix),
+    offset = offset,
+    intended = tibble(week = analysis_visits, mean = unname(m),
+                      sd = sqrt(diag(mixture_cov(S, w)))),
+    mix = mix, m = m, S = S, w = w
+  )
+}
+
+# Draws from the placebo block of a joint prior
+rmix <- function(n, m, S, w) {
+  x <- MASS::mvrnorm(n, m, S)
+  robust <- runif(n) < w
+  if (any(robust)) {
+    x[robust, ] <- MASS::mvrnorm(sum(robust), m, robust_cov)
+  }
+  colnames(x) <- visit_names
+  x
+}
+
+# Seed offsets of the four main analyses are those of the earlier revisions
+prior_specs <- list(
+  joint_spec(lmr_predictive_mean, lmr_cov_prior, 0, 4L),
+  visitwise_spec(prior_parameters$mean, prior_parameters$sd, 0L),
+  joint_spec(map_predictive_mean, map_cov_informative,
+             map_settings$robust_weight, 3L),
+  # Weak prior: centered at the historical means
+  visitwise_spec(prior_parameters$mean, rep(prior_sd$placebo_weak, n_visits),
+                 1L)
+) |>
+  set_names(c(informative_levels, "Weak prior"))
+
+# Sensitivity: robustified meta-regression prior and a larger robust weight
+robust_weight_sens <- 0.5
+sensitivity_specs <- list(
+  joint_spec(lmr_predictive_mean, lmr_cov_prior,
+             map_settings$robust_weight, 5L),
+  joint_spec(lmr_predictive_mean, lmr_cov_prior, robust_weight_sens, 6L),
+  joint_spec(map_predictive_mean, map_cov_informative, robust_weight_sens, 7L),
+  # Meta-regression margin at Week 8, weak prior at the earlier visits
+  visitwise_spec(
+    prior_parameters$mean,
+    c(rep(prior_sd$placebo_weak, n_visits - 1), prior_parameters$sd[n_visits]),
+    8L
+  )
+) |>
+  set_names(sensitivity_levels)
+
+all_specs <- c(prior_specs, sensitivity_specs)
+joint_levels <- names(keep(all_specs, \(s) !is.null(s$mix)))
+
+validate_prior(all_specs[[independent_level]]$prior, analysis_formula,
+               data = analysis_archetype, family = gaussian())
+```
+
+```{r}
+#| label: fit-function
+fit_mmrm <- function(spec, seed_offset = spec$offset,
+                     data = analysis_archetype, prior_only = FALSE,
+                     chains = mcmc_settings$chains,
+                     iter_warmup = mcmc_settings$iter_warmup,
+                     iter_sampling = mcmc_settings$iter_sampling) {
+  brm_model(
+    formula = analysis_formula,
+    data = data,
+    prior = spec$prior,
+    stanvars = spec$stanvars,
+    sample_prior = if (prior_only) "only" else "no",
+    backend = "cmdstanr",
+    seed = seed + seed_offset,
+    chains = chains,
+    cores = chains,
+    iter = iter_warmup + iter_sampling,
+    warmup = iter_warmup,
+    refresh = 0,
+    silent = 2,
+    control = list(adapt_delta = mcmc_settings$adapt_delta,
+                   max_treedepth = mcmc_settings$max_treedepth)
+  )
+}
+
+# Compile each model once in the main R process before fits run in parallel.
+# The parallel processes then find an up-to-date executable and do not compile
+# (parallel compilation of the same model can fail).
+compile_mmrm <- function(specs) {
+  walk(specs, \(s) fit_mmrm(s, chains = 1L, iter_warmup = 20L,
+                            iter_sampling = 20L))
+}
+fit_inputs <- list(all_specs, mcmc_settings, deparse(fit_mmrm))
+
+diagnose <- function(fits) {
+  imap_dfr(fits, \(fit, model) {
+    s <- summarize_draws(as_draws_array(fit), rhat, ess_bulk, ess_tail) |>
+      filter(str_detect(variable, "^(b_|cortime|sigma)"))
+    np <- nuts_params(fit)
+    tibble(
+      model,
+      max_rhat = max(s$rhat, na.rm = TRUE),
+      min_ess_bulk = min(s$ess_bulk, na.rm = TRUE),
+      min_ess_tail = min(s$ess_tail, na.rm = TRUE),
+      divergent = sum(np$Value[np$Parameter == "divergent__"]),
+      max_treedepth_hits = sum(np$Value[np$Parameter == "treedepth__"] >=
+                                 mcmc_settings$max_treedepth)
+    )
+  })
+}
+gt_diag <- function(x) {
+  gt_tab(x) |>
+    fmt_number(columns = max_rhat, decimals = 4) |>
+    fmt_integer(columns = c(min_ess_bulk, min_ess_tail))
+}
+```
+
+# Prior checks
+
+```{r}
+#| label: prior-only-fits
+#| cache: true
+#| cache.extra: !expr rlang::hash(c(fit_inputs, list(analysis_archetype, prior_only_settings)))
+compile_mmrm(all_specs)
+prior_only_fits <- par_map(all_specs, \(s) fit_mmrm(
+  s, s$offset + 10L, prior_only = TRUE,
+  iter_warmup = prior_only_settings$iter_warmup,
+  iter_sampling = prior_only_settings$iter_sampling
+))
+```
+
+```{r}
+#| label: prior-impl-check
+marginal_grid <- brm_marginal_grid(analysis_archetype, analysis_formula)
+grid_for <- function(g) {
+  marginal_grid |>
+    filter(group == g) |>
+    mutate(week = parse_number(as.character(time))) |>
+    arrange(week)
+}
+placebo_grid <- grid_for("Placebo")
+active_grid <- grid_for("Active")
+
+marginal_matrix <- function(draws_tbl, grid) {
+  draws_tbl |>
+    as_tibble() |>
+    select(all_of(grid$name)) |>
+    as.matrix() |>
+    `colnames<-`(paste0("Week", grid$week))
+}
+
+prior_marginals <- map(prior_only_fits, \(fit) {
+  d <- brm_marginal_draws(model = fit, effect_size = FALSE)
+  list(placebo = marginal_matrix(d$response, placebo_grid),
+       effect = marginal_matrix(d$difference_group, active_grid))
+})
+
+intended <- imap_dfr(all_specs, \(s, model)
+  mutate(s$intended, model = model, quantity = "Placebo mean")) |>
+  bind_rows(
+    crossing(model = names(all_specs), week = analysis_visits) |>
+      mutate(mean = 0, sd = prior_sd$effect,
+             quantity = "Active minus placebo")
+  )
+
+realized <- imap_dfr(prior_marginals, \(m, model) bind_rows(
+  tibble(model, quantity = "Placebo mean", week = analysis_visits,
+         draw_mean = colMeans(m$placebo), draw_sd = apply(m$placebo, 2, sd)),
+  tibble(model, quantity = "Active minus placebo", week = analysis_visits,
+         draw_mean = colMeans(m$effect), draw_sd = apply(m$effect, 2, sd))
+))
+
+prior_impl_check <- intended |>
+  left_join(realized, by = c("model", "quantity", "week")) |>
+  mutate(sd_ratio = draw_sd / sd)
+
+prior_impl_check |>
+  mutate(group = paste(short_label(model), quantity, sep = ": ")) |>
+  select(group, week, mean, sd, draw_mean, draw_sd, sd_ratio) |>
+  gt_tab(groupname_col = "group") |>
+  fmt_number(columns = sd_ratio, decimals = 3)
+
+# Reported in the manuscript: range of the SD ratios (draws / intended)
+prior_sd_ratios <- prior_impl_check |>
+  summarize(sd_ratio_min = min(sd_ratio), sd_ratio_max = max(sd_ratio),
+            .by = c(model, quantity))
+gt_tab(prior_sd_ratios, groupname_col = "quantity", decimals = 3)
+
+# Correlation of the placebo block: prior-only fits vs. intended joint priors
+imap_dfr(all_specs[joint_levels], \(s, model) tibble(
+  model,
+  max_abs_difference = max(abs(
+    cor(prior_marginals[[model]]$placebo) - cov2cor(mixture_cov(s$S, s$w))
+  ))
+)) |>
+  gt_tab(decimals = 3)
+
+# Sampling diagnostics of the prior-only fits
+gt_diag(diagnose(prior_only_fits))
+```
+
+```{r}
+#| label: prior-plausibility
+baseline_mean <- mean(distinct(trial_data, patient, baseline)$baseline)
+pp_rows <- analysis_archetype |>
+  as_tibble() |>
+  filter(!is.na(change)) |>
+  mutate(
+    baseline_raw = baseline_centered + baseline_mean,
+    lower = planning$cdrs_range[1] - baseline_raw,
+    upper = planning$cdrs_range[2] - baseline_raw,
+    week = parse_number(as.character(visit)),
+    cell = paste(treatment, visit, sep = "_")
+  )
+
+set.seed(seed)
+prior_yrep <- map(prior_only_fits, \(fit)
+  posterior_predict(fit, newdata = pp_rows, ndraws = 2000))
+
+outside <- function(y) {
+  lo <- matrix(pp_rows$lower, nrow(y), ncol(y), byrow = TRUE)
+  up <- matrix(pp_rows$upper, nrow(y), ncol(y), byrow = TRUE)
+  (y < lo) | (y > up)
+}
+
+# Reference: the simulated data themselves (Gaussian errors, no truncation)
+reference_outside <- trial_data |>
+  summarize(p = mean(
+    change_complete + baseline < planning$cdrs_range[1] |
+      change_complete + baseline > planning$cdrs_range[2]
+  )) |>
+  pull(p)
+
+prior_plausibility <- imap_dfr(prior_yrep, \(y, model) {
+  o <- outside(y)
+  tibble(
+    model,
+    week = c("All", as.character(analysis_visits)),
+    proportion_outside = c(
+      mean(o), map_dbl(analysis_visits, \(w) mean(o[, pp_rows$week == w]))
+    )
+  )
+}) |>
+  bind_rows(tibble(model = "Reference: simulated data", week = "All",
+                   proportion_outside = reference_outside))
+
+prior_plausibility |>
+  gt_tab(groupname_col = "model") |>
+  fmt_percent(columns = proportion_outside, decimals = 1)
+```
+
+```{r}
+#| label: prior-data-conflict
+# Two-sided prior predictive tail probability of the observed placebo mean
+# (unadjusted mean of the patients observed at the visit), relative to the
+# prior predictive distribution of that mean for the observed design
+cell_index <- split(seq_len(nrow(pp_rows)), pp_rows$cell)
+
+prior_predictive_check <- function(data) {
+  observed_cells <- data |>
+    filter(!is.na(change), treatment == "Placebo") |>
+    mutate(cell = paste(treatment, visit, sep = "_")) |>
+    summarize(observed = mean(change), .by = c(cell, week))
+  imap_dfr(prior_yrep[setdiff(names(prior_yrep), "Weak prior")], \(y, model) {
+    observed_cells |>
+      mutate(
+        model = model,
+        prior_pred_median = map_dbl(
+          cell, \(c) median(rowMeans(y[, cell_index[[c]]]))
+        ),
+        p_two_sided = map2_dbl(cell, observed, \(c, obs) {
+          m <- rowMeans(y[, cell_index[[c]]])
+          min(1, 2 * min(mean(m <= obs), mean(m >= obs)))
+        })
+      )
+  }) |>
+    select(model, week, observed, prior_pred_median, p_two_sided)
+}
+
+# Joint check over the five visits: Mahalanobis distance of the vector of
+# observed placebo means from the prior predictive mean (prior predictive
+# covariance), referred to its prior predictive distribution
+joint_conflict_check <- function(data) {
+  observed <- data |>
+    filter(!is.na(change), treatment == "Placebo") |>
+    summarize(observed = mean(change), .by = visit) |>
+    arrange(visit) |>
+    pull(observed)
+  cells <- paste0("Placebo_", visit_names)
+  imap_dfr(prior_yrep[setdiff(names(prior_yrep), "Weak prior")], \(y, model) {
+    m <- sapply(cells, \(c) rowMeans(y[, cell_index[[c]]]))
+    center <- colMeans(m)
+    covariance <- cov(m)
+    tibble(
+      model,
+      distance = mahalanobis(observed, center, covariance),
+      p_joint = mean(mahalanobis(m, center, covariance) >= distance)
+    )
+  })
+}
+
+prior_data_conflict <- prior_predictive_check(trial_data)
+prior_data_conflict |>
+  gt_tab(groupname_col = "model") |>
+  fmt_number(columns = p_two_sided, decimals = 3)
+prior_data_conflict |>
+  summarize(p_min = min(p_two_sided), .by = model) |>
+  gt_tab(decimals = 3)
+
+joint_conflict <- joint_conflict_check(trial_data)
+gt_tab(joint_conflict, decimals = 3)
+```
+
+# Model fitting
+
+```{r}
+#| label: fits
+#| cache: true
+#| cache.extra: !expr rlang::hash(c(fit_inputs, list(analysis_archetype)))
+# Main analyses and sensitivity analyses
+compile_mmrm(all_specs)
+all_fits <- par_map(all_specs, fit_mmrm)
+```
+
+```{r}
+#| label: fit-reml
+fit_primary <- all_fits[[primary_level]]
+
+fit_reml <- function(data) {
+  mmrm(
+    change ~ treatment * visit + baseline_centered * visit +
+      us(visit | patient),
+    data = data |> filter(!is.na(change)) |> mutate(patient = factor(patient)),
+    reml = TRUE,
+    method = "Satterthwaite"
+  )
+}
+fit_frequentist <- fit_reml(trial_data)
+summary(fit_frequentist)
+```
+
+# Diagnostics
+
+```{r}
+#| label: diag-overview
+diag_overview <- diagnose(all_fits)
+gt_diag(diag_overview)
+```
+
+```{r}
+#| label: fig-app-traceplots
+#| fig-cap: "Trace plots of selected parameters, analysis with the joint meta-regression prior."
+#| code-fold: true
+trace_pars <- str_subset(
+  variables(as_draws_df(fit_primary)),
+  paste0("^b_(x_Placebo_Week8|x_Active_Week8|",
+         "nuisance_baseline_centered$|sigma_visitWeek8)")
+)
+p <- mcmc_trace(as_draws_array(fit_primary), pars = trace_pars,
+                facet_args = list(nrow = 2)) +
+  theme(legend.position = "bottom") +
+  guides(color = guide_legend(nrow = 1))
+save_fig(p, "fig-app-traceplots")
+```
+
+```{r}
+#| label: fig-app-ppcheck-overall
+#| fig-cap: "Posterior predictive check, analysis with the joint meta-regression prior."
+#| code-fold: true
+p <- pp_check(fit_primary, ndraws = 100) +
+  labs(x = "Change from baseline in CDRS-R total score (points)") +
+  theme(legend.position = "bottom")
+save_fig(p, "fig-app-ppcheck-overall")
+```
+
+```{r}
+#| label: fig-app-ppcheck-visit
+#| fig-cap: "Posterior predictive check by visit, analysis with the joint meta-regression prior."
+#| fig-height: 3.5
+#| code-fold: true
+p <- pp_check(fit_primary, type = "dens_overlay_grouped",
+              group = "visit", ndraws = 100,
+              facet_args = list(nrow = 1)) +
+  labs(x = "Change from baseline in CDRS-R total score (points)") +
+  theme(legend.position = "bottom",
+        axis.text.x = element_text(size = rel(0.8)))
+save_fig(p, "fig-app-ppcheck-visit", height = 3.5)
+```
+
+# Marginal inference
+
+```{r}
+#| label: marginals
+# Marginal summaries of the Bayesian fits and the REML fit of one scenario
+summarize_scenario <- function(fits, reml_fit) {
+  draws <- map(fits, \(fit) brm_marginal_draws(model = fit,
+                                               effect_size = FALSE))
+  summaries <- imap_dfr(draws, \(d, model)
+    brm_marginal_summaries(draws = d, level = 0.95) |>
+      mutate(model = model))
+  probabilities <- imap_dfr(draws, \(d, model)
+    brm_marginal_probabilities(
+      draws = d, direction = c("less", "less"),
+      threshold = c(planning$null_margin, planning$clinically_relevant_margin)
+    ) |>
+      mutate(model = model))
+
+  tidy_bayes <- function(marginal_name, group_name) {
+    summaries |>
+      filter(marginal == marginal_name, group == group_name) |>
+      select(model, time, statistic, value, mcse) |>
+      pivot_wider(names_from = statistic, values_from = c(value, mcse)) |>
+      transmute(source = model, week = parse_number(as.character(time)),
+                estimate = value_median, sd = value_sd, lower = value_lower,
+                upper = value_upper, mcse = mcse_median)
+  }
+
+  emm <- emmeans(reml_fit, ~ treatment | visit,
+                 at = list(baseline_centered = 0))
+  # Wald intervals with normal quantiles (df = Inf)
+  reml_placebo <- summary(emm, infer = TRUE, df = Inf) |>
+    as_tibble() |>
+    filter(treatment == "Placebo") |>
+    transmute(source = "Frequentist",
+              week = parse_number(as.character(visit)),
+              estimate = emmean, sd = SE, lower = asymp.LCL,
+              upper = asymp.UCL)
+  reml_effect <- contrast(emm, method = "revpairwise") |>
+    summary(infer = TRUE, adjust = "none", df = Inf) |>
+    as_tibble() |>
+    transmute(source = "Frequentist",
+              week = parse_number(as.character(visit)),
+              estimate, sd = SE, lower = asymp.LCL, upper = asymp.UCL)
+
+  probabilities_wide <- probabilities |>
+    filter(group == "Active") |>
+    transmute(source = model, week = parse_number(as.character(time)),
+              name = if_else(threshold == planning$null_margin,
+                             "pr_benefit", "pr_relevant"),
+              value) |>
+    pivot_wider()
+
+  finish <- function(x) {
+    x |>
+      mutate(source = factor(source, levels = all_levels),
+             width = upper - lower) |>
+      mutate(width_vs_reml = width / width[source == "Frequentist"] - 1,
+             .by = week) |>
+      arrange(source, week)
+  }
+
+  list(
+    draws = draws,
+    effect = bind_rows(tidy_bayes("difference_group", "Active"),
+                       reml_effect) |>
+      left_join(probabilities_wide, by = c("source", "week")) |>
+      finish(),
+    placebo = bind_rows(tidy_bayes("response", "Placebo"), reml_placebo) |>
+      finish()
+  )
+}
+
+# Week 8 results of one scenario: placebo mean and treatment difference
+week8_table <- function(scenario, placebo_true) {
+  full_join(
+    scenario$placebo |>
+      filter(week == planning$primary_visit) |>
+      transmute(source, placebo = estimate, placebo_lower = lower,
+                placebo_upper = upper, placebo_width = width,
+                placebo_width_vs_weak =
+                  width / width[source == "Weak prior"] - 1,
+                placebo_bias = estimate - placebo_true),
+    scenario$effect |>
+      filter(week == planning$primary_visit) |>
+      transmute(source, effect = estimate, effect_lower = lower,
+                effect_upper = upper,
+                effect_bias = estimate - treatment_effect_truth[n_visits],
+                pr_benefit, pr_relevant),
+    by = "source"
+  )
+}
+gt_week8 <- function(x, ...) {
+  gt_tab(x, ...) |>
+    fmt_percent(columns = placebo_width_vs_weak, decimals = 0) |>
+    fmt_number(columns = c(pr_benefit, pr_relevant), decimals = 3) |>
+    tab_spanner("Placebo mean, Week 8", columns = starts_with("placebo")) |>
+    tab_spanner("Active minus placebo, Week 8",
+                columns = c(starts_with("effect"), pr_benefit, pr_relevant))
+}
+
+# All fits are summarized; tables and figures of the main analyses use the
+# five main analyses only
+main <- summarize_scenario(all_fits, fit_frequentist)
+main_only <- function(x) {
+  x |>
+    filter(source %in% analysis_levels) |>
+    mutate(source = droplevels(source))
+}
+comparison_effect <- main_only(main$effect)
+comparison_placebo <- main_only(main$placebo)
+```
+
+```{r}
+#| label: outp-results-table
+bind_rows(
+  truth_effect |> transmute(source = "True value", week, estimate = value),
+  comparison_effect |> mutate(source = as.character(source))
+) |>
+  select(source, week, estimate, sd, lower, upper, pr_benefit, pr_relevant) |>
+  gt_tab(groupname_col = "source") |>
+  fmt_number(columns = c(pr_benefit, pr_relevant), decimals = 3) |>
+  tab_spanner("95% interval", columns = c(lower, upper))
+
+# Largest Monte Carlo standard error of the posterior medians
+tibble(
+  quantity = c("Active minus placebo", "Placebo mean"),
+  mcse = c(max(comparison_effect$mcse, na.rm = TRUE),
+           max(comparison_placebo$mcse, na.rm = TRUE))
+) |>
+  gt_tab(decimals = 3) |>
+  cols_label(mcse = "Largest MCSE of the posterior median")
+```
+
+```{r}
+#| label: outp-comparison-placebo
+bind_rows(
+  truth_placebo |> transmute(source = "True value", week, estimate = value),
+  comparison_placebo |> mutate(source = as.character(source))
+) |>
+  select(source, week, estimate, sd, lower, upper, width, width_vs_reml) |>
+  gt_tab(groupname_col = "source") |>
+  fmt_percent(columns = width_vs_reml, decimals = 0) |>
+  tab_spanner("95% interval", columns = c(lower, upper))
+```
+
+```{r}
+#| label: outp-comparison-effect
+comparison_effect |>
+  filter(week == planning$primary_visit) |>
+  select(-mcse, -week) |>
+  gt_tab() |>
+  fmt_percent(columns = width_vs_reml, decimals = 0) |>
+  fmt_number(columns = c(pr_benefit, pr_relevant), decimals = 3) |>
+  tab_spanner("95% interval", columns = c(lower, upper)) |>
+  tab_header(title = "Active minus placebo at Week 8")
+```
+
+```{r}
+#| label: weak-vs-reml
+bind_rows(
+  "Placebo mean" = comparison_placebo,
+  "Active minus placebo" = comparison_effect,
+  .id = "quantity"
+) |>
+  filter(source %in% c("Weak prior", "Frequentist")) |>
+  select(quantity, source, week, estimate, sd, width) |>
+  pivot_wider(names_from = source, values_from = c(estimate, sd, width)) |>
+  transmute(
+    quantity, week,
+    estimate_difference = `estimate_Weak prior` - estimate_Frequentist,
+    sd_ratio = `sd_Weak prior` / sd_Frequentist,
+    width_ratio = `width_Weak prior` / width_Frequentist
+  ) |>
+  gt_tab(groupname_col = "quantity", decimals = 3) |>
+  tab_header(title = "Weak prior vs. REML")
+```
+
+# Prior influence and sensitivity
+
+```{r}
+#| label: outp-prior-table
+# Marginal prior ESS of the joint priors, with the posterior median residual
+# SD of the joint meta-regression analysis: variance ratio (normal prior) or ELIR (mixture)
+sigma_median <- as_draws_df(fit_primary) |>
+  as_tibble() |>
+  select(starts_with("b_sigma_visitWeek")) |>
+  exp() |>
+  map_dbl(median) |>
+  unname()
+
+ess_prior <- imap_dfr(all_specs[joint_levels], \(s, model) {
+  sd_informative <- sqrt(diag(s$S))
+  tibble(
+    model, week = analysis_visits, mean = unname(s$m),
+    sd_pred = sd_informative, sd_prior = s$intended$sd, sigma = sigma_median,
+    ess = if (s$w == 0) {
+      sigma^2 / sd_informative^2
+    } else {
+      pmap_dbl(
+        list(mean, sd_informative, residual_sd_planning, sigma),
+        \(m, s1, s2, sig) RBesT::ess(
+          RBesT::mixnorm(informative = c(1 - s$w, m, s1),
+                         robust = c(s$w, m, s2), sigma = sig),
+          method = "elir"
+        )
+      )
+    }
+  )
+})
+
+ess_prior |>
+  gt_tab(groupname_col = "model") |>
+  fmt_number(columns = ess, decimals = 1)
+```
+
+```{r}
+#| label: outp-borrowing
+# Borrowing for the placebo mean relative to the weak-prior analysis:
+# change in interval width, shift of the estimate, and the patient-equivalents
+# implied by the gain in posterior precision (normal approximation)
+borrowing <- main$placebo |>
+  filter(source %in% c("Weak prior", informative_levels, single_level)) |>
+  left_join(tibble(week = analysis_visits, sigma = sigma_median),
+            by = "week") |>
+  mutate(
+    width_vs_weak = width / width[source == "Weak prior"] - 1,
+    shift_vs_weak = estimate - estimate[source == "Weak prior"],
+    implied_ess = sigma^2 * (1 / sd^2 - 1 / sd[source == "Weak prior"]^2),
+    .by = week
+  ) |>
+  filter(source != "Weak prior") |>
+  select(source, week, estimate, shift_vs_weak, width, width_vs_reml,
+         width_vs_weak, implied_ess)
+
+borrowing |>
+  gt_tab(groupname_col = "source") |>
+  fmt_percent(columns = c(width_vs_reml, width_vs_weak), decimals = 0) |>
+  fmt_number(columns = implied_ess, decimals = 0)
+```
+
+```{r}
+#| label: outp-loo-sensitivity
+loo_summary <- imap_dfr(loo_fits, \(fit, s)
+  summarize_matrix(synthesis_matrix(fit)) |>
+    transmute(excluded_study = s, week, mean, sd)) |>
+  left_join(lmr_predictive_summary |> select(week, ref_mean = mean,
+                                             ref_sd = sd),
+            by = "week") |>
+  mutate(shift = mean - ref_mean, sd_ratio = sd / ref_sd)
+
+loo_summary |>
+  select(excluded_study, week, mean, shift, sd, sd_ratio) |>
+  gt_tab(groupname_col = "excluded_study")
+
+loo_summary |>
+  summarize(max_abs_shift = max(abs(shift)),
+            max_abs_shift_week8 = max(abs(shift[week == 8])),
+            sd_ratio_min = min(sd_ratio), sd_ratio_max = max(sd_ratio)) |>
+  gt_tab()
+```
+
+# Scenario with prior-data conflict
+
+The true placebo trajectory is amplified so that the placebo response at
+Week 8 is 4 points larger than the historical mean. Seed, baseline values,
+residuals, and dropout are those of the main scenario.
+
+```{r}
+#| label: conflict-data
+conflict_shift_week8 <- -4
+conflict_factor <- 1 + conflict_shift_week8 / placebo_truth[n_visits]
+placebo_truth_conflict <- conflict_factor * placebo_truth
+
+trial_data_conflict <- simulate_trial(seed, placebo_truth_conflict)
+stopifnot(identical(is.na(trial_data$change),
+                    is.na(trial_data_conflict$change)))
+archetype_conflict <- make_archetype(trial_data_conflict)
+
+tibble(week = analysis_visits, main = placebo_truth,
+       conflict = placebo_truth_conflict, shift = conflict - main,
+       shift_in_prior_sd = shift / prior_parameters$sd) |>
+  gt_tab() |>
+  tab_header(
+    title = sprintf("Amplification factor %.3f", conflict_factor)
+  )
+```
+
+```{r}
+#| label: conflict-fits
+#| cache: true
+#| cache.extra: !expr rlang::hash(c(fit_inputs, list(archetype_conflict)))
+compile_mmrm(all_specs)
+conflict_fits <- par_map(all_specs, \(s) fit_mmrm(
+  s, s$offset + 20L, data = archetype_conflict
+))
+```
+
+```{r}
+#| label: conflict-diagnostics
+fit_frequentist_conflict <- fit_reml(trial_data_conflict)
+diag_conflict <- diagnose(conflict_fits)
+gt_diag(diag_conflict)
+```
+
+```{r}
+#| label: conflict-check
+# The observed design is that of the main scenario, so the prior predictive
+# draws of the cell means can be reused
+conflict_check <- prior_predictive_check(trial_data_conflict)
+conflict_check |>
+  gt_tab(groupname_col = "model") |>
+  fmt_number(columns = p_two_sided, decimals = 3)
+
+joint_conflict_conflict <- joint_conflict_check(trial_data_conflict)
+gt_tab(joint_conflict_conflict, decimals = 3)
+```
+
+```{r}
+#| label: outp-conflict-table
+conflict <- summarize_scenario(conflict_fits, fit_frequentist_conflict)
+conflict_table <- week8_table(conflict, placebo_truth_conflict[n_visits])
+
+conflict_table |>
+  filter(source %in% analysis_levels) |>
+  gt_week8() |>
+  tab_footnote(sprintf(
+    "True values: placebo mean %.2f, difference %.2f.",
+    placebo_truth_conflict[n_visits], treatment_effect_truth[n_visits]
+  ))
+```
+
+# Sensitivity to robustification and single-visit prior
+
+Robustified meta-regression prior (weights 0.2 and 0.5), multivariate MAP
+prior with weight 0.5, and the meta-regression prior at Week 8 only, next to
+the corresponding main analyses, in both scenarios. Prior checks and prior ESS of these priors are reported with those
+of the main analyses.
+
+```{r}
+#| label: outp-sensitivity-table
+sensitivity_table <- bind_rows(
+  "Main scenario" = week8_table(main, placebo_truth[n_visits]),
+  "Conflict scenario" = conflict_table,
+  .id = "scenario"
+) |>
+  filter(source %in% c("Weak prior", primary_level, map_level,
+                       sensitivity_levels))
+gt_week8(sensitivity_table, groupname_col = "scenario")
+
+# Prior predictive tail probability of the observed Week 8 placebo mean
+bind_rows("Main scenario" = prior_data_conflict,
+          "Conflict scenario" = conflict_check, .id = "scenario") |>
+  filter(week == planning$primary_visit) |>
+  select(scenario, model, p_two_sided) |>
+  pivot_wider(names_from = scenario, values_from = p_two_sided) |>
+  gt_tab(decimals = 3)
+```
+
+```{r}
+#| label: outp-mixture-weights
+# Posterior weight of the robust component: posterior mean of the conditional
+# probability that the coefficient vector comes from the robust component.
+# The components differ in the placebo block only, so the other coefficients
+# cancel.
+robust_weight_posterior <- function(fit, s) {
+  b <- unclass(as_draws_matrix(fit, variable = paste0("b_", placebo_names)))
+  b <- b[, paste0("b_", placebo_names)]
+  log_informative <- log1p(-s$w) +
+    mvtnorm::dmvnorm(b, unname(s$m), unname(s$S), log = TRUE)
+  log_robust <- log(s$w) +
+    mvtnorm::dmvnorm(b, unname(s$m), unname(robust_cov), log = TRUE)
+  mean(plogis(log_robust - log_informative))
+}
+
+robust_levels <- names(keep(all_specs[joint_levels], \(s) s$w > 0))
+mixture_weights <- map_dfr(robust_levels, \(model) tibble(
+  model,
+  prior_weight = all_specs[[model]]$w,
+  main = robust_weight_posterior(all_fits[[model]], all_specs[[model]]),
+  conflict = robust_weight_posterior(conflict_fits[[model]],
+                                     all_specs[[model]])
+))
+gt_tab(mixture_weights, decimals = 3) |>
+  tab_spanner("Posterior weight of the robust component",
+              columns = c(main, conflict))
+
+# Joint prior-data conflict check, both scenarios
+bind_rows("Main scenario" = joint_conflict,
+          "Conflict scenario" = joint_conflict_conflict, .id = "scenario") |>
+  gt_tab(groupname_col = "scenario", decimals = 3)
+```
+
+# Figures
+
+```{r}
+#| label: fig-by-analysis
+#| code-fold: true
+plot_by_analysis <- function(data, truth, y_label, y_limits, y_major,
+                             reference = NULL) {
+  pos <- position_dodge(width = 0.7)
+  ggplot(data, aes(week, estimate, color = source, shape = source)) +
+    reference +
+    geom_segment(
+      data = truth,
+      aes(x = week - 0.45, xend = week + 0.45, y = value, yend = value),
+      inherit.aes = FALSE, linewidth = 0.5
+    ) +
+    geom_errorbar(aes(ymin = lower, ymax = upper), width = 0.4,
+                  position = pos) +
+    geom_point(size = 2.4, position = pos) +
+    scale_color_manual(values = analysis_cols, labels = analysis_labels) +
+    scale_shape_manual(values = analysis_shapes, labels = analysis_labels) +
+    scale_x_continuous(breaks = analysis_visits) +
+    scale_y_continuous(
+      breaks = seq(y_limits[1], y_limits[2], y_major),
+      minor_breaks = seq(y_limits[1], y_limits[2], 1)
+    ) +
+    coord_cartesian(xlim = c(0.5, 8.5), ylim = y_limits, expand = FALSE) +
+    labs(x = x_week, y = y_label) +
+    one_row_legend +
+    theme(panel.grid.minor.y = element_line(linewidth = 0.2))
+}
+```
+
+```{r}
+#| label: fig-cs-placebo-compare
+#| fig-cap: "Placebo marginal mean change from baseline in CDRS-R total score with 95% intervals, by analysis. Horizontal lines: true values."
+#| code-fold: true
+p <- plot_by_analysis(
+  comparison_placebo, truth_placebo,
+  y_label = y_placebo,
+  y_limits = c(-30, -5), y_major = 5
+)
+save_fig(p, "fig-cs-placebo-compare")
+```
+
+```{r}
+#| label: fig-cs-teffect
+#| fig-cap: "Difference (active minus placebo) in mean change from baseline in CDRS-R total score with 95% intervals, by analysis. Horizontal lines: true values; solid line: no difference; dashed line: clinically relevant margin."
+#| code-fold: true
+p <- plot_by_analysis(
+  comparison_effect, truth_effect,
+  y_label = y_effect,
+  y_limits = c(-8, 3), y_major = 1,
+  reference = list(
+    geom_hline(yintercept = planning$null_margin, color = "gray40"),
+    geom_hline(yintercept = planning$clinically_relevant_margin,
+               color = "gray40", linetype = "dashed")
+  )
+)
+save_fig(p, "fig-cs-teffect")
+```
+
+```{r}
+#| label: fig-prior-posterior
+#| fig-cap: "Prior and posterior of the placebo mean change from baseline in CDRS-R total score by visit (50% and 95% intervals)."
+#| code-fold: true
+set.seed(seed)
+lmr_prior_matrix <- rmix(4000, lmr_predictive_mean, lmr_cov_prior, 0)
+map_prior_matrix <- rmix(4000, map_predictive_mean, map_cov_informative,
+                         map_settings$robust_weight)
+
+prior_matrix_long <- function(m, model) {
+  as_tibble(m) |>
+    pivot_longer(everything(), names_to = "week", names_prefix = "Week") |>
+    transmute(model, week = as.numeric(week), value)
+}
+
+prior_long <- bind_rows(
+  prior_matrix_long(lmr_prior_matrix, primary_level),
+  prior_matrix_long(lmr_prior_matrix, independent_level),
+  prior_matrix_long(map_prior_matrix, map_level)
+) |>
+  mutate(distribution = "Prior")
+
+posterior_long <- imap_dfr(
+  main$draws[informative_levels],
+  \(d, model) prior_matrix_long(marginal_matrix(d$response, placebo_grid),
+                                model)
+) |>
+  mutate(distribution = "Posterior")
+
+p <- bind_rows(prior_long, posterior_long) |>
+  mutate(
+    distribution = factor(distribution, c("Prior", "Posterior")),
+    model = factor(short_label(model), short_label(informative_levels))
+  ) |>
+  ggplot(aes(x = week, y = value, fill = distribution, color = distribution,
+             group = interaction(week, distribution))) +
+  stat_halfeye(
+    orientation = "vertical", side = "right", scale = 0.7, slab_alpha = 0.5,
+    .width = c(0.5, 0.95), point_size = 1.2, position = "identity"
+  ) +
+  facet_wrap(vars(model), nrow = 1) +
+  scale_fill_manual(values = c(Prior = "#f38c36", Posterior = "#0073c2")) +
+  scale_color_manual(values = c(Prior = "#a8571b", Posterior = "#00457a")) +
+  scale_x_continuous(breaks = analysis_visits,
+                     expand = expansion(add = c(0.5, 1.5))) +
+  scale_y_continuous(breaks = seq(-35, 0, 5)) +
+  coord_cartesian(ylim = c(-35, 0)) +
+  labs(x = x_week, y = y_placebo) +
+  one_row_legend
+save_fig(p, "fig-prior-posterior")
+```
+
+```{r}
+#| label: fig-posterior-probabilities
+#| fig-cap: "Posterior probabilities of benefit and of clinically relevant benefit by visit. Dashed line: success threshold."
+#| code-fold: true
+p <- comparison_effect |>
+  filter(source != "Frequentist") |>
+  pivot_longer(c(pr_benefit, pr_relevant), names_to = "criterion") |>
+  mutate(criterion = factor(
+    criterion, c("pr_benefit", "pr_relevant"),
+    c("Pr(\u03b4 < 0 | y)", "Pr(\u03b4 < \u22123 | y)")
+  )) |>
+  ggplot(aes(week, value, color = source, shape = source)) +
+  geom_hline(yintercept = planning$posterior_probability_threshold,
+             linetype = "dashed", color = "gray40") +
+  geom_line() +
+  geom_point(size = 2.2) +
+  facet_wrap(vars(criterion), nrow = 1) +
+  scale_color_manual(values = analysis_cols, labels = analysis_labels) +
+  scale_shape_manual(values = analysis_shapes, labels = analysis_labels) +
+  scale_x_continuous(breaks = analysis_visits,
+                     expand = expansion(add = 0.4)) +
+  scale_y_continuous(breaks = seq(0, 1, 0.2)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  labs(x = x_week, y = "Posterior probability") +
+  one_row_legend
+save_fig(p, "fig-posterior-probabilities")
+```
+
+# Saved outputs
+
+```{r}
+#| label: save
+list(
+  historical_meta_regression_draws = map(lmr_fits, "draws"),
+  historical_multivariate_map_draws = map(map_fits, "draws"),
+  joint_priors = map(all_specs[joint_levels], "mix"),
+  mmrm_bayesian_fits = all_fits,
+  mmrm_prior_only_fits = prior_only_fits,
+  mmrm_frequentist_reml = fit_frequentist,
+  mmrm_bayesian_fits_conflict = conflict_fits
+) |>
+  iwalk(\(x, name) saveRDS(x, file.path("objects", paste0(name, ".rds"))))
+
+list(
+  treatment_effect_summaries = main$effect,
+  placebo_mean_summaries = main$placebo,
+  prior_ess = ess_prior,
+  prior_sd_ratios = prior_sd_ratios,
+  borrowing = borrowing,
+  prior_plausibility = prior_plausibility,
+  prior_data_conflict = prior_data_conflict,
+  diagnostics = bind_rows(main = diag_overview, conflict = diag_conflict,
+                          .id = "scenario"),
+  conflict_scenario = conflict_table,
+  conflict_prior_predictive_check = conflict_check,
+  joint_conflict_check = bind_rows(main = joint_conflict,
+                                   conflict = joint_conflict_conflict,
+                                   .id = "scenario"),
+  mixture_weights = mixture_weights,
+  robustification_sensitivity = sensitivity_table,
+  lmr_within_study_sensitivity = lmr_sensitivity,
+  map_within_study_sensitivity = map_sensitivity,
+  loo_sensitivity = loo_summary
+) |>
+  iwalk(\(x, name) write_csv(x, file.path("objects", paste0(name, ".csv"))))
+```
+
+# Session info
+
+```{r}
+#| label: session
+# Commit of the repository the report was rendered from
+tryCatch(system("git rev-parse HEAD", intern = TRUE), error = \(e) NA)
+cmdstanr::cmdstan_version()
+sessionInfo()
+writeLines(capture.output(sessionInfo()), "objects/session_info.txt")
+
+script_runtime <- difftime(Sys.time(), script_start, units = "mins")
+cat(sprintf("Total run time: %.1f minutes\n", as.numeric(script_runtime)))
+```

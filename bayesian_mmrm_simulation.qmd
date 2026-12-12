@@ -1,0 +1,623 @@
+---
+title: "Bayesian MMRM: operating characteristics in the conjugate setting"
+subtitle: "Companion simulation report"
+author: "Christian Stock"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    code-tools: true
+    embed-resources: true
+    df-print: paged
+    fig-width: 8
+    fig-height: 5
+params:
+  repo: "https://github.com/Boehringer-Ingelheim/bayesian-mmrm-archetypes" 
+  slurm: true        # false: run the scenarios one after another on this machine
+  cores: 32          # cores per scenario
+  n_sims: 10000      # simulated trials per scenario
+execute:
+  echo: true
+  warning: false
+  message: false
+  comment: "#"
+---
+
+# About this report
+
+Operating characteristics of the placebo priors of the case study in the
+conjugate setting of the manuscript (Section "Joint versus independent priors
+on visit-wise means"): complete data and a normal likelihood for the visit
+means of both arms, so that the posterior is available in closed form and no
+MCMC is needed. Source: `r params$repo` (the commit is recorded under Session
+info). Figures are written to `figures/`, results to `objects/`.
+
+Setting. Placebo and active patients have complete data at five visits with
+within-patient covariance $\Sigma$ (planning values of the case study). The
+parameters are the placebo means and the treatment effects at the five visits,
+as in the effects archetype; the treatment effects have independent
+$N(0, 15^2)$ priors. The placebo prior is a normal distribution or a
+two-component normal mixture. The posterior is then a normal distribution or
+a normal mixture with updated weights. Two versions are simulated: $\Sigma$
+known, and $\Sigma$ replaced by the pooled sample covariance of the simulated
+trial (plug-in), which approximates an analysis with estimated covariance but
+ignores its uncertainty.
+
+Scenarios. The true placebo trajectory is the historical mean trajectory,
+amplified so that the Week 8 mean differs from the historical mean by a given
+shift (negative: larger placebo response than in the historical data). The
+true treatment effects are zero (type I error) or those of the case study
+(power).
+
+| Manuscript item | Chunk label |
+|---|---|
+| Type I error and power by shift | `fig-sim-error`, `fig-sim-power`, `outp-sim-table` |
+| Bias and RMSE of the Week 8 treatment difference | `fig-sim-bias`, `fig-sim-rmse` |
+| Posterior weight of the robust component | `fig-sim-weight` |
+| Detection of conflict by the prior predictive checks | `fig-sim-conflict` |
+| Agreement of simulation and closed-form results | `sim-validation` |
+
+# Setup
+
+```{r}
+#| label: setup
+script_start <- Sys.time()
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(tibble)
+  library(readr)
+  library(ggplot2)
+  library(gt)
+  library(future)
+  library(future.batchtools)
+  library(furrr)
+})
+
+seed <- 4567L
+set.seed(seed)
+n_sims <- as.integer(params$n_sims)
+cores_per_scenario <- as.integer(params$cores)
+
+dir.create("figures", showWarnings = FALSE)
+dir.create("objects", showWarnings = FALSE)
+```
+
+```{r}
+#| label: setup-output
+#| code-fold: true
+save_fig <- function(plot, name, width = 8, height = 5) {
+  ggsave(
+    filename = file.path("figures", paste0(name, ".pdf")),
+    plot = plot, width = width, height = height, device = cairo_pdf
+  )
+  plot
+}
+
+theme_set(
+  theme_bw(base_size = 13) +
+    theme(
+      panel.grid.minor = element_blank(),
+      strip.background = element_rect(fill = "gray95"),
+      legend.position = "bottom",
+      legend.title = element_blank()
+    )
+)
+
+col_labels <- c(
+  prior = "Prior", covariance = "Covariance", shift = "Shift (points)",
+  type1 = "Type I error", power = "Power", bias_effect = "Bias",
+  rmse_effect = "RMSE", bias_placebo = "Bias, placebo mean",
+  w_robust = "Posterior weight, robust", flag_week8 = "Flagged, Week 8 check",
+  flag_joint = "Flagged, joint check", quantity = "Quantity",
+  max_abs_difference = "Max. |simulated − closed form|",
+  max_mcse = "Largest MCSE"
+)
+gt_tab <- function(data, groupname_col = NULL, decimals = 3) {
+  data <- ungroup(data)
+  labs <- col_labels[setdiff(intersect(names(col_labels), names(data)),
+                             groupname_col)]
+  gt(data, groupname_col = groupname_col) |>
+    cols_label(.list = as.list(labs)) |>
+    fmt_number(columns = where(is.double), decimals = decimals) |>
+    sub_missing(missing_text = "—") |>
+    opt_row_striping() |>
+    tab_options(table.font.size = px(13), data_row.padding = px(3))
+}
+```
+
+# Design and priors
+
+Design values are those of the case study. The prior means, standard
+deviations, and correlations are the values reported in the manuscript
+(two decimals).
+
+```{r}
+#| label: design
+analysis_visits <- c(1, 2, 4, 6, 8)
+J <- length(analysis_visits)
+visit_names <- paste0("Week", analysis_visits)
+log_time <- log1p(analysis_visits)
+
+n_P <- 60L
+n_A <- 120L
+success_threshold <- 0.975   # success: Pr(delta_Week8 < 0 | y) > threshold
+check_level <- 0.05          # a conflict check flags if its tail prob. is below
+effect_sd <- 15
+weak_sd <- 30
+
+# Within-patient covariance (planning values)
+residual_sd <- c(6.5, 7.5, 8, 9, 9.5)
+Sigma <- diag(residual_sd) %*%
+  outer(log_time, log_time, \(a, b) 0.7^abs(a - b)) %*%
+  diag(residual_sd)
+Sigma_chol <- chol(Sigma)
+
+cov_from <- function(sd, corr) {
+  diag(sd) %*% matrix(corr, J, J, byrow = TRUE) %*% diag(sd)
+}
+
+# Meta-regression prior: predictive mean, SD, and correlation
+lmr_mean <- c(-7.78, -13.40, -18.65, -20.99, -22.16)
+lmr_cov <- cov_from(
+  c(1.68, 1.45, 1.25, 1.19, 1.19),
+  c(1.00, 0.89, 0.78, 0.66, 0.53,
+    0.89, 1.00, 0.85, 0.75, 0.62,
+    0.78, 0.85, 1.00, 0.83, 0.74,
+    0.66, 0.75, 0.83, 1.00, 0.84,
+    0.53, 0.62, 0.74, 0.84, 1.00)
+)
+
+# Multivariate MAP prior: informative component
+map_mean <- c(-7.95, -13.44, -18.99, -20.89, -21.97)
+map_cov <- cov_from(
+  c(1.45, 1.75, 1.87, 1.60, 1.72),
+  c(1.00, 0.80, 0.63, 0.48, 0.40,
+    0.80, 1.00, 0.78, 0.57, 0.49,
+    0.63, 0.78, 1.00, 0.68, 0.60,
+    0.48, 0.57, 0.68, 1.00, 0.71,
+    0.40, 0.49, 0.60, 0.71, 1.00)
+)
+stopifnot(
+  min(eigen(lmr_cov, symmetric = TRUE)$values) > 0,
+  min(eigen(map_cov, symmetric = TRUE)$values) > 0
+)
+
+# A prior is a list of components (weight, mean, covariance). The robust
+# component has the mean of the informative one and covariance Sigma / n0,
+# the information of n0 patients (n0 = 1: unit information, as in the case
+# study).
+component <- function(w, m, V) list(w = w, m = m, V = V)
+robust <- function(m, V, w, n0 = 1) {
+  list(component(1 - w, m, V), component(w, m, Sigma / n0))
+}
+priors <- list(
+  "Weak prior" = list(component(1, rep(0, J), diag(weak_sd^2, J))),
+  "Meta-reg., joint" = list(component(1, lmr_mean, lmr_cov)),
+  "Meta-reg., independent" =
+    list(component(1, lmr_mean, diag(diag(lmr_cov)))),
+  "Meta-reg., robust (w = 0.2)" = robust(lmr_mean, lmr_cov, 0.2),
+  "Meta-reg., robust (w = 0.5)" = robust(lmr_mean, lmr_cov, 0.5),
+  "Meta-reg., robust (w = 0.5, n0 = 5)" = robust(lmr_mean, lmr_cov, 0.5, 5),
+  "Multivariate MAP (w = 0.2)" = robust(map_mean, map_cov, 0.2),
+  "Multivariate MAP (w = 0.5)" = robust(map_mean, map_cov, 0.5)
+)
+prior_names <- names(priors)
+n_priors <- length(priors)
+single_component <- prior_names[map_int(priors, length) == 1L]
+
+prior_cols <- c("#868686", "#f38c36", "#a8571b", "#d9b24c", "#8c7a2e",
+                "#4f9e72", "#7b4fa0", "#c08fd6") |>
+  set_names(prior_names)
+prior_shapes <- c(15, 16, 1, 17, 2, 6, 18, 5) |>
+  set_names(prior_names)
+```
+
+# Posterior in closed form
+
+With $\theta = (\mu_{\mathrm{PBO}}, \delta)$, the arm means
+$\bar y = (\bar y_{\mathrm{PBO}}, \bar y_{\mathrm{ACT}})$ satisfy
+$\bar y \sim N(H\theta, R)$, with $H$ mapping $\theta$ to the two mean
+vectors and $R$ block-diagonal with blocks $\Sigma / n$. For prior component
+$k$, $\theta \sim N(a_k, P_k)$, the posterior is
+$N\{C_k (P_k^{-1} a_k + H^\top R^{-1} \bar y),\, C_k\}$ with
+$C_k = (P_k^{-1} + H^\top R^{-1} H)^{-1}$, and the posterior weight is
+proportional to $w_k\, N(\bar y;\, H a_k,\, H P_k H^\top + R)$.
+
+```{r}
+#| label: posterior
+block_diag <- function(A, B) {
+  rbind(cbind(A, matrix(0, nrow(A), ncol(B))),
+        cbind(matrix(0, nrow(B), ncol(A)), B))
+}
+H <- rbind(cbind(diag(J), matrix(0, J, J)), cbind(diag(J), diag(J)))
+i_placebo <- J          # Week 8 placebo mean
+i_effect <- 2L * J      # Week 8 treatment difference
+
+# Log normal density up to the constant shared by all components
+log_density <- function(y, m, S) {
+  -0.5 * (as.numeric(determinant(S)$modulus) + mahalanobis(y, m, S))
+}
+
+# Quantities of a prior that do not depend on the data. The prior predictive
+# distribution of the placebo arm means, used for the conflict checks, is
+# evaluated with the planning covariance.
+prepare_prior <- function(prior, n_reference = 2e5) {
+  components <- map(prior, \(k) {
+    a <- c(k$m, rep(0, J))
+    P <- block_diag(k$V, diag(effect_sd^2, J))
+    P_inv <- solve(P)
+    list(w = k$w, P_inv = P_inv, P_inv_a = drop(P_inv %*% a),
+         Ha = drop(H %*% a), HPHt = H %*% P %*% t(H))
+  })
+  w <- map_dbl(prior, "w")
+  predictive_cov <- map(prior, \(k) k$V + Sigma / n_P)
+  cov_mix <- reduce(map2(w, predictive_cov, `*`), `+`)
+  # Reference distribution of the Mahalanobis distance: chi-squared for a
+  # normal prior, simulated for a mixture
+  reference <- if (length(prior) == 1L) {
+    NULL
+  } else {
+    k <- sample(seq_along(w), n_reference, replace = TRUE, prob = w)
+    z <- matrix(rnorm(n_reference * J), n_reference)
+    for (i in seq_along(w)) {
+      z[k == i, ] <- z[k == i, , drop = FALSE] %*% chol(predictive_cov[[i]])
+    }
+    sort(mahalanobis(z, rep(0, J), cov_mix))
+  }
+  list(components = components, w = w, m = prior[[1]]$m,
+       sd_week8 = map_dbl(predictive_cov, \(S) sqrt(S[J, J])),
+       cov_mix = cov_mix, reference = reference)
+}
+set.seed(seed)
+prepared <- map(priors, prepare_prior)
+
+result_names <- c("est_effect", "est_placebo", "pr_benefit", "w_robust",
+                  "p_week8", "p_joint")
+
+# Posterior summaries and conflict checks of one trial under all priors.
+# S: covariance used in the analysis (known or plug-in).
+analyze_trial <- function(ybar_p, ybar_a, S) {
+  y <- c(ybar_p, ybar_a)
+  S_inv <- solve(S)
+  R <- block_diag(S / n_P, S / n_A)
+  HtRinv <- crossprod(H, block_diag(n_P * S_inv, n_A * S_inv))
+  information <- HtRinv %*% H
+  b <- drop(HtRinv %*% y)
+
+  out <- vapply(prepared, function(prior) {
+    post <- lapply(prior$components, function(k) {
+      C <- solve(k$P_inv + information)
+      mu <- drop(C %*% (k$P_inv_a + b))
+      c(log_w = log(k$w) + log_density(y, k$Ha, k$HPHt + R),
+        placebo = unname(mu[i_placebo]), effect = unname(mu[i_effect]),
+        effect_sd = sqrt(C[i_effect, i_effect]))
+    })
+    post <- do.call(rbind, post)
+    w_post <- exp(post[, "log_w"] - max(post[, "log_w"]))
+    w_post <- w_post / sum(w_post)
+
+    # Prior predictive checks of the observed placebo means
+    cdf <- sum(prior$w * pnorm(ybar_p[J], prior$m[J], prior$sd_week8))
+    distance <- mahalanobis(ybar_p, prior$m, prior$cov_mix)
+    p_joint <- if (is.null(prior$reference)) {
+      pchisq(distance, df = J, lower.tail = FALSE)
+    } else {
+      1 - findInterval(distance, prior$reference) / length(prior$reference)
+    }
+
+    c(sum(w_post * post[, "effect"]),
+      sum(w_post * post[, "placebo"]),
+      sum(w_post * pnorm(0, post[, "effect"], post[, "effect_sd"])),
+      if (length(w_post) == 2L) w_post[2] else NA_real_,
+      2 * min(cdf, 1 - cdf),
+      p_joint)
+  }, numeric(length(result_names)))
+  out <- t(out)
+  colnames(out) <- result_names
+  out
+}
+```
+
+# Scenarios and simulation
+
+```{r}
+#| label: scenarios
+effects <- list(
+  "Null" = rep(0, J),
+  "Alternative" = c(-0.76, -1.40, -2.10, -2.75, -3.15)
+)
+# True placebo means: historical mean trajectory, amplified so that the
+# Week 8 mean differs from the historical mean by `shift`
+placebo_mean <- function(shift) lmr_mean * (1 + shift / lmr_mean[J])
+
+scenario_tbl <- crossing(
+  shift = seq(-6, 6, by = 1),
+  effect = names(effects),
+  covariance = c("Known", "Plug-in")
+) |>
+  mutate(scenario_id = sprintf("s%03d", row_number()))
+n_scenarios <- nrow(scenario_tbl)
+n_scenarios
+
+# Simulate and analyze the trials `ids` of one scenario
+simulate_trials <- function(ids, scn) {
+  mu_p <- placebo_mean(scn$shift)
+  mu_a <- mu_p + effects[[scn$effect]]
+  arm <- function(n, mu) {
+    sweep(matrix(rnorm(n * J), n) %*% Sigma_chol, 2, mu, `+`)
+  }
+  out <- lapply(ids, function(i) {
+    y_p <- arm(n_P, mu_p)
+    y_a <- arm(n_A, mu_a)
+    S <- if (scn$covariance == "Known") {
+      Sigma
+    } else {
+      ((n_P - 1) * cov(y_p) + (n_A - 1) * cov(y_a)) / (n_P + n_A - 2)
+    }
+    analyze_trial(colMeans(y_p), colMeans(y_a), S)
+  })
+  bind_cols(
+    tibble(sim_id = rep(ids, each = n_priors),
+           prior = rep(prior_names, times = length(ids))),
+    as_tibble(do.call(rbind, out))
+  )
+}
+
+# One scenario: the trials are split into one block per core
+simulate_scenario <- function(scn, n_sims, workers) {
+  blocks <- split(seq_len(n_sims),
+                  cut(seq_len(n_sims), workers, labels = FALSE))
+  future_map_dfr(blocks, \(ids) simulate_trials(ids, scn),
+                 .options = furrr_options(seed = TRUE))
+}
+```
+
+Nested parallelization: one Slurm job per scenario (`slurm.tmpl`), and within
+a job the simulated trials are spread over the cores of the node.
+
+```{r}
+#| label: plan
+options(future.fork.enable = TRUE)
+outer_plan <- if (isTRUE(params$slurm)) {
+  tweak(
+    batchtools_slurm,
+    template = "slurm.tmpl",
+    resources = list(ncpus = cores_per_scenario, walltime = 60 * 60,
+                     memory = 2048, omp.threads = 1L, blas.threads = 1L),
+    workers = n_scenarios
+  )
+} else {
+  sequential
+}
+plan(list(outer_plan, tweak(multicore, workers = cores_per_scenario)))
+```
+
+```{r}
+#| label: simulation
+#| cache: true
+#| cache.extra: !expr rlang::hash(list(scenario_tbl, priors, n_sims, seed, deparse(analyze_trial), deparse(simulate_trials)))
+# One row per scenario, simulated trial, and prior
+results <- future_map_dfr(
+  split(scenario_tbl, scenario_tbl$scenario_id),
+  \(scn) simulate_scenario(scn, n_sims, cores_per_scenario),
+  .id = "scenario_id",
+  .options = furrr_options(
+    seed = TRUE, packages = c("dplyr", "tibble", "purrr", "furrr")
+  )
+) |>
+  left_join(scenario_tbl, by = "scenario_id") |>
+  mutate(prior = factor(prior, levels = prior_names))
+```
+
+```{r}
+#| label: plan-reset
+plan(sequential)
+dim(results)
+saveRDS(results, "objects/conjugate_simulation_results.rds")
+```
+
+# Operating characteristics
+
+```{r}
+#| label: performance
+true_effect <- map_dbl(effects, J)
+
+performance <- results |>
+  mutate(
+    success = pr_benefit > success_threshold,
+    error_effect = est_effect - unname(true_effect[effect]),
+    error_placebo = est_placebo - (lmr_mean[J] + shift)
+  ) |>
+  summarize(
+    p_success = mean(success),
+    mcse_success = sqrt(p_success * (1 - p_success) / n()),
+    bias_effect = mean(error_effect),
+    rmse_effect = sqrt(mean(error_effect^2)),
+    bias_placebo = mean(error_placebo),
+    w_robust = mean(w_robust),
+    flag_week8 = mean(p_week8 < check_level),
+    flag_joint = mean(p_joint < check_level),
+    .by = c(covariance, effect, shift, prior)
+  )
+write_csv(performance, "objects/conjugate_simulation_performance.csv")
+
+tibble(max_mcse = max(performance$mcse_success)) |>
+  gt_tab(decimals = 4)
+```
+
+```{r}
+#| label: outp-sim-table
+# Type I error, power, and bias and RMSE of the Week 8 treatment difference
+# (under the alternative) at selected shifts, known covariance
+performance |>
+  filter(covariance == "Known", shift %in% c(-4, -2, 0, 2, 4)) |>
+  select(prior, shift, effect, p_success, bias_effect, rmse_effect,
+         w_robust) |>
+  pivot_wider(names_from = effect,
+              values_from = c(p_success, bias_effect, rmse_effect, w_robust)) |>
+  transmute(prior, shift, type1 = p_success_Null,
+            power = p_success_Alternative,
+            bias_effect = bias_effect_Alternative,
+            rmse_effect = rmse_effect_Alternative,
+            w_robust = w_robust_Alternative) |>
+  arrange(shift, prior) |>
+  gt_tab(groupname_col = "shift")
+```
+
+```{r}
+#| label: fig-helper
+#| code-fold: true
+x_shift <- paste0("True minus historical placebo mean change ",
+                  "at Week 8 (points)")
+plot_by_shift <- function(data, y, y_label, reference = NULL) {
+  ggplot(data, aes(shift, {{ y }}, color = prior, shape = prior)) +
+    reference +
+    geom_line(linewidth = 0.5) +
+    geom_point(size = 1.8) +
+    facet_wrap(vars(covariance), nrow = 1,
+               labeller = as_labeller(\(x) paste(x, "covariance"))) +
+    scale_color_manual(values = prior_cols) +
+    scale_shape_manual(values = prior_shapes) +
+    scale_x_continuous(breaks = seq(-6, 6, 2)) +
+    labs(x = x_shift, y = y_label) +
+    guides(color = guide_legend(nrow = 3), shape = guide_legend(nrow = 3))
+}
+```
+
+```{r}
+#| label: fig-sim-error
+#| fig-cap: "Type I error rate of the success rule by shift of the true placebo trajectory. Dashed line: 0.025."
+#| code-fold: true
+p <- performance |>
+  filter(effect == "Null") |>
+  plot_by_shift(p_success, "Type I error rate",
+                geom_hline(yintercept = 1 - success_threshold,
+                           linetype = "dashed", color = "gray40")) +
+  scale_y_continuous(trans = "sqrt",
+                     breaks = c(0.005, 0.025, 0.1, 0.2, 0.4, 0.6, 0.8))
+save_fig(p, "fig-sim-error")
+```
+
+```{r}
+#| label: fig-sim-power
+#| fig-cap: "Power of the success rule under the treatment effects of the case study, by shift of the true placebo trajectory."
+#| code-fold: true
+p <- performance |>
+  filter(effect == "Alternative") |>
+  plot_by_shift(p_success, "Power") +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2))
+save_fig(p, "fig-sim-power")
+```
+
+```{r}
+#| label: fig-sim-bias
+#| fig-cap: "Bias of the posterior mean of the Week 8 treatment difference (alternative), by shift of the true placebo trajectory."
+#| code-fold: true
+p <- performance |>
+  filter(effect == "Alternative") |>
+  plot_by_shift(bias_effect, "Bias (points)",
+                geom_hline(yintercept = 0, color = "gray40"))
+save_fig(p, "fig-sim-bias")
+```
+
+```{r}
+#| label: fig-sim-rmse
+#| fig-cap: "Root mean squared error of the posterior mean of the Week 8 treatment difference (alternative), by shift of the true placebo trajectory."
+#| code-fold: true
+p <- performance |>
+  filter(effect == "Alternative") |>
+  plot_by_shift(rmse_effect, "RMSE (points)")
+save_fig(p, "fig-sim-rmse")
+```
+
+```{r}
+#| label: fig-sim-weight
+#| fig-cap: "Mean posterior weight of the robust component (alternative), by shift of the true placebo trajectory."
+#| code-fold: true
+p <- performance |>
+  filter(effect == "Alternative", !prior %in% single_component) |>
+  plot_by_shift(w_robust, "Posterior weight of the robust component") +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2))
+save_fig(p, "fig-sim-weight")
+```
+
+```{r}
+#| label: fig-sim-conflict
+#| fig-cap: "Proportion of trials flagged by the prior predictive checks of the observed placebo means at the 0.05 level (alternative): Week 8 mean and joint check over the five visits."
+#| fig-height: 7
+#| code-fold: true
+p <- performance |>
+  filter(effect == "Alternative", prior != "Weak prior") |>
+  pivot_longer(c(flag_week8, flag_joint), names_to = "check") |>
+  mutate(check = if_else(check == "flag_week8", "Week 8 check",
+                         "Joint check")) |>
+  plot_by_shift(value, "Proportion of trials flagged",
+                geom_hline(yintercept = check_level, linetype = "dashed",
+                           color = "gray40")) +
+  facet_grid(vars(check), vars(covariance)) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2))
+save_fig(p, "fig-sim-conflict", height = 7)
+```
+
+# Agreement with closed-form results
+
+For a normal prior and known covariance, the posterior mean of the Week 8
+treatment difference is linear in the arm means, so bias, RMSE, and the
+probability of success are available without simulation.
+
+```{r}
+#| label: sim-validation
+closed_form <- function(prior_name, shift, effect) {
+  k <- prepared[[prior_name]]$components[[1]]
+  mu_p <- placebo_mean(shift)
+  mu_y <- c(mu_p, mu_p + effects[[effect]])
+  R <- block_diag(Sigma / n_P, Sigma / n_A)
+  HtRinv <- crossprod(H, solve(R))
+  C <- solve(k$P_inv + HtRinv %*% H)
+  L <- (C %*% HtRinv)[i_effect, ]
+  mean_est <- sum(L * mu_y) + sum(C[i_effect, ] * k$P_inv_a)
+  sd_est <- sqrt(drop(L %*% R %*% L))
+  sd_post <- sqrt(C[i_effect, i_effect])
+  bias <- mean_est - effects[[effect]][J]
+  tibble(
+    cf_success = pnorm((qnorm(1 - success_threshold) * sd_post - mean_est) /
+                         sd_est),
+    cf_bias = bias,
+    cf_rmse = sqrt(bias^2 + sd_est^2)
+  )
+}
+
+validation <- performance |>
+  filter(covariance == "Known", prior %in% single_component) |>
+  mutate(cf = pmap(list(as.character(prior), shift, effect), closed_form)) |>
+  unnest(cf)
+
+tibble(
+  quantity = c("Probability of success", "Bias", "RMSE"),
+  max_abs_difference = c(
+    max(abs(validation$p_success - validation$cf_success)),
+    max(abs(validation$bias_effect - validation$cf_bias)),
+    max(abs(validation$rmse_effect - validation$cf_rmse))
+  )
+) |>
+  gt_tab(decimals = 4)
+```
+
+# Session info
+
+```{r}
+#| label: session
+tryCatch(system("git rev-parse HEAD", intern = TRUE), error = \(e) NA)
+sessionInfo()
+writeLines(capture.output(sessionInfo()),
+           "objects/session_info_conjugate_simulation.txt")
+
+script_runtime <- difftime(Sys.time(), script_start, units = "mins")
+cat(sprintf("Total run time: %.1f minutes\n", as.numeric(script_runtime)))
+```
